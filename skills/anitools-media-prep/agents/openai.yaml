@@ -1,0 +1,4 @@
+interface:
+  display_name: "Anime Media Prep"
+  short_description: "Prep anime media for browser playback"
+  default_prompt: "Use $anitools-media-prep to convert episodes, fetch Jimaku subtitles, sync them, and build a drag-drop folder."
