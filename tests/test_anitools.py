@@ -197,6 +197,49 @@ class AnitoolsResumeTests(unittest.TestCase):
         log_entries_after = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(len(log_entries_after), 1)
 
+    def test_assemble_player_ready_hardlink_mode_creates_hardlinks(self) -> None:
+        root = self.make_case_dir()
+        video_dir = root / "video"
+        subtitle_dir = root / "subs"
+        output_dir = root / "Player Ready"
+        central_log_dir = root / "media-hygiene"
+        video_dir.mkdir()
+        subtitle_dir.mkdir()
+
+        source_video = video_dir / "Show - 01.mkv"
+        source_subtitle = subtitle_dir / "Show - 01.srt"
+        source_video.write_bytes(b"video-1")
+        source_subtitle.write_text(
+            "1\n00:00:01,000 --> 00:00:02,000\none\n",
+            encoding="utf-8",
+        )
+
+        exit_code = self.run_main(
+            [
+                "assemble-player-ready",
+                "--video-dir",
+                str(video_dir),
+                "--subtitle-dir",
+                str(subtitle_dir),
+                "--output-dir",
+                str(output_dir),
+                "--central-log-dir",
+                str(central_log_dir),
+                "--link-mode",
+                "hardlink",
+            ]
+        )
+        self.assertEqual(exit_code, 0)
+
+        dest_video = output_dir / source_video.name
+        dest_subtitle = output_dir / source_subtitle.name
+        self.assertTrue(dest_video.exists())
+        self.assertTrue(dest_subtitle.exists())
+        self.assertEqual(source_video.stat().st_ino, dest_video.stat().st_ino)
+        self.assertEqual(source_subtitle.stat().st_ino, dest_subtitle.stat().st_ino)
+        self.assertEqual(source_video.stat().st_nlink, 2)
+        self.assertEqual(source_subtitle.stat().st_nlink, 2)
+
     def test_assemble_player_ready_plan_mode_does_not_write_outputs(self) -> None:
         root = self.make_case_dir()
         video_dir = root / "video"

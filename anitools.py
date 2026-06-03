@@ -824,7 +824,7 @@ def place_file(source: Path, dest: Path, link_mode: str, overwrite: bool, *, pla
         shutil.copy2(source, dest)
         return "copy"
     else:
-        dest.hardlink_to(source)
+        os.link(source, dest)
         return "hardlink"
 
 
