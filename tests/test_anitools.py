@@ -277,6 +277,38 @@ class AnitoolsResumeTests(unittest.TestCase):
         self.assertTrue(dest.exists())
         self.assertFalse(sidecar.exists())
 
+    def test_place_file_plan_preserves_existing_appledouble_sidecar(self) -> None:
+        root = self.make_case_dir()
+        source = root / "source.srt"
+        dest = root / "dest.srt"
+        source.write_text("payload\n", encoding="utf-8")
+        dest.write_text("existing\n", encoding="utf-8")
+        sidecar = dest.with_name(f"._{dest.name}")
+        sidecar.write_bytes(b"appledouble")
+
+        with mock.patch.object(anitools.shutil, "copy2") as copy2:
+            action = anitools.place_file(source, dest, "copy", overwrite=False, plan=True)
+
+        self.assertEqual(action, "skip")
+        copy2.assert_not_called()
+        self.assertTrue(dest.exists())
+        self.assertTrue(sidecar.exists())
+
+    def test_place_file_keep_removes_existing_appledouble_sidecar(self) -> None:
+        root = self.make_case_dir()
+        dest = root / "dest.srt"
+        dest.write_text("existing\n", encoding="utf-8")
+        sidecar = dest.with_name(f"._{dest.name}")
+        sidecar.write_bytes(b"appledouble")
+
+        with mock.patch.object(anitools.shutil, "copy2") as copy2:
+            action = anitools.place_file(dest, dest, "copy", overwrite=False)
+
+        self.assertEqual(action, "keep")
+        copy2.assert_not_called()
+        self.assertTrue(dest.exists())
+        self.assertFalse(sidecar.exists())
+
     def test_assemble_player_ready_plan_mode_does_not_write_outputs(self) -> None:
         root = self.make_case_dir()
         video_dir = root / "video"

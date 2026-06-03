@@ -821,11 +821,14 @@ def remove_appledouble_sidecar(path: Path) -> None:
 
 def place_file(source: Path, dest: Path, link_mode: str, overwrite: bool, *, plan: bool = False) -> str:
     if same_path(source, dest):
+        if not plan:
+            remove_appledouble_sidecar(dest)
         print(f"{'PLAN ' if plan else ''}KEEP {dest.name}")
         return "keep"
     if dest.exists():
         if not overwrite:
-            remove_appledouble_sidecar(dest)
+            if not plan:
+                remove_appledouble_sidecar(dest)
             print(f"{'PLAN ' if plan else ''}SKIP {dest.name}")
             return "skip"
         if plan:
