@@ -804,27 +804,45 @@ def same_path(left: Path, right: Path) -> bool:
         return False
 
 
+def appledouble_sidecar_path(path: Path) -> Path:
+    return path.with_name(f"._{path.name}")
+
+
+def remove_appledouble_sidecar(path: Path) -> None:
+    # On macOS volumes that externalize resource forks, copying media can leave
+    # a visible AppleDouble companion file ("._name.ext"). Strip it so player-
+    # ready output counts reflect only the media assets we intended to place.
+    sidecar = appledouble_sidecar_path(path)
+    try:
+        sidecar.unlink()
+    except FileNotFoundError:
+        pass
+
+
 def place_file(source: Path, dest: Path, link_mode: str, overwrite: bool, *, plan: bool = False) -> str:
     if same_path(source, dest):
         print(f"{'PLAN ' if plan else ''}KEEP {dest.name}")
         return "keep"
     if dest.exists():
         if not overwrite:
+            remove_appledouble_sidecar(dest)
             print(f"{'PLAN ' if plan else ''}SKIP {dest.name}")
             return "skip"
         if plan:
             print(f"PLAN REPLACE {source} -> {dest}")
             return link_mode
         dest.unlink()
+        remove_appledouble_sidecar(dest)
     elif plan:
         print(f"PLAN ADD {source} -> {dest}")
         return link_mode
     print(f"ADD {source} -> {dest}")
     if link_mode == "copy":
         shutil.copy2(source, dest)
+        remove_appledouble_sidecar(dest)
         return "copy"
     else:
-        os.link(source, dest)
+        dest.hardlink_to(source)
         return "hardlink"
 
 

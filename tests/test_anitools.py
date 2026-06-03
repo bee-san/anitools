@@ -240,6 +240,43 @@ class AnitoolsResumeTests(unittest.TestCase):
         self.assertEqual(source_video.stat().st_nlink, 2)
         self.assertEqual(source_subtitle.stat().st_nlink, 2)
 
+    def test_place_file_copy_strips_appledouble_sidecar(self) -> None:
+        root = self.make_case_dir()
+        source = root / "source.srt"
+        dest = root / "dest.srt"
+        source.write_text("payload\n", encoding="utf-8")
+        sidecar = dest.with_name(f"._{dest.name}")
+
+        def fake_copy2(src: Path, dst: Path) -> str:
+            Path(dst).write_text(Path(src).read_text(encoding="utf-8"), encoding="utf-8")
+            sidecar.write_bytes(b"appledouble")
+            return str(dst)
+
+        with mock.patch.object(anitools.shutil, "copy2", side_effect=fake_copy2) as copy2:
+            action = anitools.place_file(source, dest, "copy", overwrite=False)
+
+        self.assertEqual(action, "copy")
+        copy2.assert_called_once()
+        self.assertTrue(dest.exists())
+        self.assertFalse(sidecar.exists())
+
+    def test_place_file_skip_removes_existing_appledouble_sidecar(self) -> None:
+        root = self.make_case_dir()
+        source = root / "source.srt"
+        dest = root / "dest.srt"
+        source.write_text("payload\n", encoding="utf-8")
+        dest.write_text("existing\n", encoding="utf-8")
+        sidecar = dest.with_name(f"._{dest.name}")
+        sidecar.write_bytes(b"appledouble")
+
+        with mock.patch.object(anitools.shutil, "copy2") as copy2:
+            action = anitools.place_file(source, dest, "copy", overwrite=False)
+
+        self.assertEqual(action, "skip")
+        copy2.assert_not_called()
+        self.assertTrue(dest.exists())
+        self.assertFalse(sidecar.exists())
+
     def test_assemble_player_ready_plan_mode_does_not_write_outputs(self) -> None:
         root = self.make_case_dir()
         video_dir = root / "video"
