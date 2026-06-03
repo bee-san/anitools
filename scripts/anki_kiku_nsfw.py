@@ -1,4 +1,5 @@
 import argparse
+import base64
 import concurrent.futures
 import json
 import re
@@ -6,28 +7,38 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import urllib.error
 import urllib.request
 import unicodedata
+from datetime import datetime, timedelta
 from html import unescape
 from pathlib import Path
+from urllib.parse import unquote
 
 
 URL_DEFAULT = "http://127.0.0.1:8765"
-QUERY_DEFAULT = "note:Kiku"
+QUERY_DEFAULT = "note:Kiku -tag:NSFW -tag:SFW"
 TAG_DEFAULT = "NSFW"
+SFW_TAG_DEFAULT = "SFW"
 CLASSIFIER_DEFAULT = "codex"
 CODEX_MODEL_DEFAULT = "gpt-5.3-codex-spark"
 CODEX_FALLBACK_MODELS_DEFAULT = ("gpt-5.4-mini",)
-CODEX_BATCH_SIZE_DEFAULT = 100
+CODEX_BATCH_SIZE_DEFAULT = 4
 CODEX_PARALLELISM_DEFAULT = 4
-CODEX_TIMEOUT_DEFAULT = 180
+CODEX_TIMEOUT_DEFAULT = 600
 CODEX_RETRIES_DEFAULT = 2
 CODEX_REASONING_EFFORT_DEFAULT = "low"
+CODEX_IMAGE_FIELD_DEFAULT = "Picture"
 
 HTML_RE = re.compile(r"<[^>]+>")
 WS_RE = re.compile(r"\s+")
 DECOR_RE = re.compile(r"[●○◯〇*＊・…♥♡❤❤︎💗💓💕💞💘💖💝]+")
+IMG_SRC_RE = re.compile(r"""<img\b[^>]*\bsrc=["']([^"']+)["']""", re.IGNORECASE)
+TRY_AGAIN_AT_RE = re.compile(
+    r"try again at ([A-Za-z]{3}\s+\d{1,2}(?:st|nd|rd|th),\s+\d{4}\s+\d{1,2}:\d{2}\s+[AP]M)",
+    re.IGNORECASE,
+)
 
 CENSOR = r"[●○◯〇*＊・…♥♡❤︎❤]?"
 
@@ -1049,17 +1060,123 @@ def chunked(items, size: int):
         yield items[index : index + size]
 
 
-def build_codex_prompt(batch):
-    payload = [{"index": index, "sentence": item["sentence"]} for index, item in enumerate(batch)]
+def extract_first_image_filename(value: str) -> str | None:
+    match = IMG_SRC_RE.search(value or "")
+    if not match:
+        return None
+    source = unescape(match.group(1).strip())
+    if not source or source.startswith(("http://", "https://", "data:")):
+        return None
+    source = source.split("?", 1)[0].split("#", 1)[0]
+    return unquote(source)
+
+
+def get_media_dir_path(url: str) -> Path | None:
+    try:
+        media_dir = invoke(url, "getMediaDirPath")
+    except RuntimeError:
+        return None
+    return Path(media_dir) if media_dir else None
+
+
+def materialize_media_file(
+    filename: str,
+    url: str,
+    cache_dir: Path,
+    media_dir: Path | None,
+    cache: dict[str, Path | None],
+    cache_lock: threading.Lock,
+):
+    with cache_lock:
+        cached = cache.get(filename)
+        if cached is not None or filename in cache:
+            return cached
+
+    if media_dir is not None:
+        direct_path = media_dir / filename
+        if direct_path.is_file():
+            with cache_lock:
+                cache[filename] = direct_path
+            return direct_path
+
+    try:
+        encoded = invoke(url, "retrieveMediaFile", filename=filename)
+    except RuntimeError:
+        with cache_lock:
+            cache[filename] = None
+        return None
+    if not encoded:
+        with cache_lock:
+            cache[filename] = None
+        return None
+
+    output_path = cache_dir / f"{Path(filename).stem}-{threading.get_ident()}{Path(filename).suffix}"
+    try:
+        output_path.write_bytes(base64.b64decode(encoded))
+    except (ValueError, OSError):
+        with cache_lock:
+            cache[filename] = None
+        return None
+    with cache_lock:
+        cache[filename] = output_path
+    return output_path
+
+
+def build_codex_batch_payload(
+    batch,
+    args,
+    media_dir: Path | None,
+    cache_dir: Path,
+    media_cache: dict[str, Path | None],
+    cache_lock: threading.Lock,
+):
+    payload = []
+    image_paths = []
+    use_images = not args.no_codex_images
+    for index, item in enumerate(batch):
+        payload_item = {"index": index, "sentence": item["sentence"]}
+        if use_images:
+            picture_filename = item.get("picture_filename")
+            payload_item["picture_filename"] = picture_filename
+            image_path = None
+            if picture_filename:
+                image_path = materialize_media_file(
+                    picture_filename,
+                    args.url,
+                    cache_dir,
+                    media_dir,
+                    media_cache,
+                    cache_lock,
+                )
+            if image_path is not None:
+                payload_item["image_attachment_index"] = len(image_paths)
+                image_paths.append(image_path)
+            else:
+                payload_item["image_attachment_index"] = None
+        payload.append(payload_item)
+    return payload, image_paths
+
+
+def build_codex_prompt(payload, *, use_images: bool):
+    image_instructions = ""
+    if use_images:
+        image_instructions = (
+            "Use both the sentence text and the attached Kiku Picture image when available.\n"
+            "If an item has `image_attachment_index`, the attached image at that zero-based index belongs to that item.\n"
+            "If `image_attachment_index` is null, no Picture image was available for that item, so classify from the sentence alone.\n"
+            "If either the sentence or the image by itself would be awkward to open in front of a boss, mark nsfw=true.\n"
+        )
     return (
-        "Classify each sentence for workplace-safe display.\n"
-        "The user wants to tag Anki Sentence fields as NSFW when the sentence itself would likely be awkward to open in front of their boss because it is sexual, pornographic, fetishistic, nude/fanservice-heavy, explicitly erotic, or obviously lewd.\n"
-        "These are often Japanese VN/anime sentence fragments with no surrounding context.\n\n"
+        "Classify each Kiku note for workplace-safe display.\n"
+        "The user wants to tag Anki notes as NSFW when the note content itself would likely be awkward to open in front of their boss because it is sexual, pornographic, fetishistic, nude/fanservice-heavy, explicitly erotic, or obviously lewd.\n"
+        "These are often Japanese VN/anime sentence fragments with optional screenshots.\n\n"
+        f"{image_instructions}\n"
         "Rules:\n"
         "- Mark nsfw=true for explicit sex/body terms, nudity/exposure, sexual intent, fetish/porn terms, sexual fluids, obvious moaning, adult-media references, love-hotel references, or clearly sexualized fanservice/body-display lines.\n"
+        "- Mark nsfw=true for clearly sexual or nude imagery even if the sentence text is bland.\n"
         "- Mark nsfw=false for ordinary profanity, nonsexual romance, mild kissing, nonsexual clothing/body references, nonsexual travel/hotel mentions, or accidental substring overlaps.\n"
-        "- Base the decision on the sentence text itself, not imagined surrounding scene context.\n"
-        "- If the sentence is ambiguous but plausibly sexual or fanservice-heavy on its face, prefer nsfw=true.\n"
+        "- Base the decision on the provided sentence text and image only, not imagined surrounding scene context.\n"
+        "- If the note is ambiguous but plausibly sexual or fanservice-heavy on its face, prefer nsfw=true.\n"
         "- Keep each reason short and concrete.\n\n"
         "Examples:\n"
         "- false: ステージの上では『ふぁっく』と叫びつつ、マイクを通して美しい歌声を響かせる。\n"
@@ -1123,6 +1240,18 @@ def normalize_codex_models(primary_model: str, fallback_models):
     return models
 
 
+def parse_capacity_retry_at(message: str):
+    match = TRY_AGAIN_AT_RE.search(message)
+    if not match:
+        return None
+    raw_text = re.sub(r"(\d{1,2})(st|nd|rd|th)", r"\1", match.group(1), flags=re.IGNORECASE)
+    try:
+        retry_at = datetime.strptime(raw_text, "%b %d, %Y %I:%M %p")
+    except ValueError:
+        return None
+    return retry_at.replace(tzinfo=datetime.now().astimezone().tzinfo)
+
+
 def is_codex_model_capacity_error(message: str) -> bool:
     lowered = message.casefold()
     markers = (
@@ -1136,14 +1265,102 @@ def is_codex_model_capacity_error(message: str) -> bool:
     return any(marker in lowered for marker in markers)
 
 
-def run_codex_batch(batch, args, schema_path: Path, workdir: Path, batch_index: int | None = None, total_batches: int | None = None):
+class ModelAvailability:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._unavailable_until = {}
+
+    def get(self, model_name: str):
+        with self._lock:
+            return self._unavailable_until.get(model_name)
+
+    def note_capacity_error(self, model_name: str, message: str):
+        retry_at = parse_capacity_retry_at(message)
+        if retry_at is None:
+            retry_at = datetime.now().astimezone() + timedelta(minutes=30)
+        with self._lock:
+            current = self._unavailable_until.get(model_name)
+            if current is None or retry_at > current:
+                self._unavailable_until[model_name] = retry_at
+            return self._unavailable_until[model_name]
+
+
+def build_checkpoint_config(args):
+    return {
+        "query": args.query,
+        "backend": args.backend,
+        "tag": args.tag,
+        "sfw_tag": args.sfw_tag,
+        "codex_model": args.codex_model,
+        "codex_fallback_models": list(args.codex_fallback_models),
+        "codex_batch_size": args.codex_batch_size,
+        "codex_parallelism": args.codex_parallelism,
+        "codex_timeout_sec": args.codex_timeout_sec,
+        "codex_retries": args.codex_retries,
+        "codex_reasoning_effort": args.codex_reasoning_effort,
+        "codex_image_field": args.codex_image_field,
+        "no_codex_images": bool(args.no_codex_images),
+    }
+
+
+def load_checkpoint_results(checkpoint_json: Path | None, checkpoint_config):
+    if checkpoint_json is None or not checkpoint_json.exists():
+        return {}
+    payload = json.loads(checkpoint_json.read_text(encoding="utf-8"))
+    if payload.get("config") != checkpoint_config:
+        raise SystemExit("checkpoint-json was created with different anki_kiku_nsfw arguments")
+    return {int(note_id): value for note_id, value in payload.get("results", {}).items()}
+
+
+def write_checkpoint_results(checkpoint_json: Path | None, checkpoint_config, note_entries, results_by_note_id):
+    if checkpoint_json is None:
+        return
+    completed = sum(1 for entry in note_entries if entry["note_id"] in results_by_note_id)
+    payload = {
+        "config": checkpoint_config,
+        "summary": {
+            "current_total_notes": len(note_entries),
+            "completed": completed,
+            "remaining": len(note_entries) - completed,
+            "stored_results": len(results_by_note_id),
+            "last_updated": datetime.now().astimezone().isoformat(),
+        },
+        "results": {str(note_id): results_by_note_id[note_id] for note_id in sorted(results_by_note_id)},
+    }
+    checkpoint_json.parent.mkdir(parents=True, exist_ok=True)
+    checkpoint_json.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def run_codex_batch(
+    batch,
+    args,
+    schema_path: Path,
+    workdir: Path,
+    media_dir: Path | None,
+    image_cache_dir: Path,
+    media_cache: dict[str, Path | None],
+    cache_lock: threading.Lock,
+    model_availability: ModelAvailability,
+    batch_index: int | None = None,
+    total_batches: int | None = None,
+):
     codex_command = resolve_codex_command()
-    prompt = build_codex_prompt(batch)
+    payload, image_paths = build_codex_batch_payload(batch, args, media_dir, image_cache_dir, media_cache, cache_lock)
+    prompt = build_codex_prompt(payload, use_images=not args.no_codex_images)
     last_error = None
     if batch_index is not None and total_batches is not None:
         print(f"classifying batch {batch_index}/{total_batches} with codex", file=sys.stderr)
     models = normalize_codex_models(args.codex_model, args.codex_fallback_models)
-    for model_index, model_name in enumerate(models):
+    for model_name in models:
+        unavailable_until = model_availability.get(model_name)
+        if unavailable_until is not None and unavailable_until > datetime.now().astimezone():
+            print(
+                f"skipping codex model {model_name} until {unavailable_until.isoformat()} after prior capacity error",
+                file=sys.stderr,
+            )
+            last_error = RuntimeError(f"Codex model {model_name} unavailable until {unavailable_until.isoformat()}")
+            continue
+
         for attempt in range(1, args.codex_retries + 2):
             with tempfile.NamedTemporaryFile("w+", encoding="utf-8", suffix=".json", delete=False) as handle:
                 output_path = Path(handle.name)
@@ -1163,8 +1380,10 @@ def run_codex_batch(batch, args, schema_path: Path, workdir: Path, batch_index: 
                     str(schema_path),
                     "-o",
                     str(output_path),
-                    "-",
                 ]
+                for image_path in image_paths:
+                    command.extend(["-i", str(image_path)])
+                command.append("-")
                 result = subprocess.run(
                     command,
                     input=prompt,
@@ -1189,10 +1408,10 @@ def run_codex_batch(batch, args, schema_path: Path, workdir: Path, batch_index: 
             finally:
                 output_path.unlink(missing_ok=True)
 
-            if is_codex_model_capacity_error(str(last_error)) and model_index + 1 < len(models):
-                next_model = models[model_index + 1]
+            if is_codex_model_capacity_error(str(last_error)):
+                retry_at = model_availability.note_capacity_error(model_name, str(last_error))
                 print(
-                    f"falling back from codex model {model_name} to {next_model} after capacity error: {last_error}",
+                    f"falling back from codex model {model_name} after capacity error until {retry_at.isoformat()}: {last_error}",
                     file=sys.stderr,
                 )
                 break
@@ -1208,19 +1427,39 @@ def run_codex_batch(batch, args, schema_path: Path, workdir: Path, batch_index: 
     raise RuntimeError(f"Codex classification failed across models {models}: {last_error}")
 
 
-def classify_note_entries_codex(note_entries, args):
+def classify_note_entries_codex(note_entries, args, *, on_batch_complete=None):
     classifications = []
     workdir = Path.cwd()
     total_batches = (len(note_entries) + args.codex_batch_size - 1) // args.codex_batch_size if note_entries else 0
     with tempfile.TemporaryDirectory(prefix="anki_kiku_nsfw_") as tempdir:
-        schema_path = Path(tempdir) / "codex_schema.json"
+        tempdir_path = Path(tempdir)
+        schema_path = tempdir_path / "codex_schema.json"
         schema_path.write_text(json.dumps(CODEX_OUTPUT_SCHEMA, ensure_ascii=False, indent=2), encoding="utf-8")
+        image_cache_dir = tempdir_path / "images"
+        image_cache_dir.mkdir()
+        media_dir = None if args.no_codex_images else get_media_dir_path(args.url)
+        media_cache: dict[str, Path | None] = {}
+        cache_lock = threading.Lock()
+        model_availability = ModelAvailability()
         batches = list(chunked(note_entries, args.codex_batch_size))
         if args.codex_parallelism <= 1 or len(batches) <= 1:
             for batch_index, batch in enumerate(batches, start=1):
-                classifications.extend(
-                    run_codex_batch(batch, args, schema_path, workdir, batch_index=batch_index, total_batches=total_batches)
+                batch_result = run_codex_batch(
+                    batch,
+                    args,
+                    schema_path,
+                    workdir,
+                    media_dir,
+                    image_cache_dir,
+                    media_cache,
+                    cache_lock,
+                    model_availability,
+                    batch_index=batch_index,
+                    total_batches=total_batches,
                 )
+                if on_batch_complete is not None:
+                    on_batch_complete(batch, batch_result)
+                classifications.extend(batch_result)
             return classifications
 
         print(
@@ -1236,6 +1475,11 @@ def classify_note_entries_codex(note_entries, args):
                     args,
                     schema_path,
                     workdir,
+                    media_dir,
+                    image_cache_dir,
+                    media_cache,
+                    cache_lock,
+                    model_availability,
                     batch_index,
                     total_batches,
                 ): batch_index - 1
@@ -1243,13 +1487,16 @@ def classify_note_entries_codex(note_entries, args):
             }
             for future in concurrent.futures.as_completed(future_map):
                 batch_slot = future_map[future]
-                ordered_results[batch_slot] = future.result()
+                batch_result = future.result()
+                ordered_results[batch_slot] = batch_result
+                if on_batch_complete is not None:
+                    on_batch_complete(batches[batch_slot], batch_result)
         for batch_result in ordered_results:
             classifications.extend(batch_result)
     return classifications
 
 
-def classify_note_entries_regex(note_entries):
+def classify_note_entries_regex(note_entries, *, on_batch_complete=None):
     classifications = []
     for entry in note_entries:
         is_nsfw, reasons, mode = classify_sentence_regex(entry["sentence"])
@@ -1261,7 +1508,36 @@ def classify_note_entries_regex(note_entries):
                 "confidence": None,
             }
         )
+    if on_batch_complete is not None:
+        on_batch_complete(note_entries, classifications)
     return classifications
+
+
+def classify_note_entries(note_entries, args):
+    checkpoint_config = build_checkpoint_config(args)
+    results_by_note_id = load_checkpoint_results(args.checkpoint_json, checkpoint_config)
+    pending_entries = [entry for entry in note_entries if entry["note_id"] not in results_by_note_id]
+
+    if args.checkpoint_json is not None and results_by_note_id:
+        print(
+            f"resuming nsfw checkpoint with {len(results_by_note_id)} stored results; {len(pending_entries)} notes remaining",
+            file=sys.stderr,
+        )
+
+    def record_batch(batch, batch_results):
+        for entry, result in zip(batch, batch_results):
+            results_by_note_id[entry["note_id"]] = result
+        write_checkpoint_results(args.checkpoint_json, checkpoint_config, note_entries, results_by_note_id)
+
+    if pending_entries:
+        if args.backend == "codex":
+            classify_note_entries_codex(pending_entries, args, on_batch_complete=record_batch)
+        else:
+            classify_note_entries_regex(pending_entries, on_batch_complete=record_batch)
+    elif args.checkpoint_json is not None:
+        write_checkpoint_results(args.checkpoint_json, checkpoint_config, note_entries, results_by_note_id)
+
+    return [results_by_note_id[entry["note_id"]] for entry in note_entries]
 
 
 def iter_notes(url: str, query: str, batch_size: int):
@@ -1272,11 +1548,53 @@ def iter_notes(url: str, query: str, batch_size: int):
             yield note
 
 
-def main():
+def plan_tag_updates(note_entries, classifications, nsfw_tag: str, sfw_tag: str):
+    matches = []
+    nsfw_note_ids = []
+    sfw_note_ids = []
+    matched_sentences = set()
+    safe_sentences = set()
+
+    for entry, classification in zip(note_entries, classifications):
+        tags = set(entry["tags"])
+        if classification["nsfw"]:
+            if nsfw_tag not in tags and sfw_tag not in tags:
+                nsfw_note_ids.append(entry["note_id"])
+                matched_sentences.add(entry["sentence"])
+                matches.append(
+                    {
+                        "note_id": entry["note_id"],
+                        "sentence": entry["sentence"],
+                        "reason_mode": classification["reason_mode"],
+                        "model": classification.get("model"),
+                        "reasons": classification["reasons"],
+                        "confidence": classification["confidence"],
+                        "existing_tags": entry["tags"],
+                        "picture_filename": entry["picture_filename"],
+                    }
+                )
+            continue
+
+        if nsfw_tag in tags or sfw_tag in tags:
+            continue
+        sfw_note_ids.append(entry["note_id"])
+        safe_sentences.add(entry["sentence"])
+
+    return {
+        "matches": sorted(matches, key=lambda item: (item["sentence"], item["note_id"])),
+        "nsfw_note_ids": nsfw_note_ids,
+        "sfw_note_ids": sfw_note_ids,
+        "matched_sentences": matched_sentences,
+        "safe_sentences": safe_sentences,
+    }
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description="Tag likely NSFW Kiku notes via AnkiConnect.")
     parser.add_argument("--url", default=URL_DEFAULT)
     parser.add_argument("--query", default=QUERY_DEFAULT)
     parser.add_argument("--tag", default=TAG_DEFAULT)
+    parser.add_argument("--sfw-tag", default=SFW_TAG_DEFAULT)
     parser.add_argument("--batch-size", type=int, default=100)
     parser.add_argument("--backend", choices=("codex", "regex"), default=CLASSIFIER_DEFAULT)
     parser.add_argument("--codex-model", default=CODEX_MODEL_DEFAULT)
@@ -1286,67 +1604,69 @@ def main():
     parser.add_argument("--codex-timeout-sec", type=int, default=CODEX_TIMEOUT_DEFAULT)
     parser.add_argument("--codex-retries", type=int, default=CODEX_RETRIES_DEFAULT)
     parser.add_argument("--codex-reasoning-effort", default=CODEX_REASONING_EFFORT_DEFAULT)
+    parser.add_argument("--codex-image-field", default=CODEX_IMAGE_FIELD_DEFAULT)
+    parser.add_argument("--no-codex-images", action="store_true")
+    parser.add_argument("--checkpoint-json", type=Path)
     parser.add_argument("--report-json", type=Path)
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--no-sync-after-apply", action="store_true")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     try:
         note_entries = []
         total_notes = 0
-        existing_tagged = 0
+        existing_nsfw_tagged = 0
+        existing_sfw_tagged = 0
+        notes_with_picture = 0
 
         for note in iter_notes(args.url, args.query, args.batch_size):
             total_notes += 1
             tags = set(note.get("tags", []))
             if args.tag in tags:
-                existing_tagged += 1
+                existing_nsfw_tagged += 1
+            if args.sfw_tag in tags:
+                existing_sfw_tagged += 1
             text = clean_text(note.get("fields", {}).get("Sentence", {}).get("value", ""))
-            note_entries.append({"note_id": note["noteId"], "sentence": text, "tags": sorted(tags)})
-
-        if args.backend == "codex":
-            classifications = classify_note_entries_codex(note_entries, args)
-        else:
-            classifications = classify_note_entries_regex(note_entries)
-
-        matches = []
-        note_ids_to_tag = []
-        matched_sentences = set()
-        for entry, classification in zip(note_entries, classifications):
-            if not classification["nsfw"]:
-                continue
-            if args.tag in entry["tags"]:
-                continue
-            note_ids_to_tag.append(entry["note_id"])
-            matched_sentences.add(entry["sentence"])
-            matches.append(
+            picture_value = note.get("fields", {}).get(args.codex_image_field, {}).get("value", "")
+            picture_filename = extract_first_image_filename(picture_value)
+            if picture_filename:
+                notes_with_picture += 1
+            note_entries.append(
                 {
-                    "note_id": entry["note_id"],
-                    "sentence": entry["sentence"],
-                    "reason_mode": classification["reason_mode"],
-                    "model": classification.get("model"),
-                    "reasons": classification["reasons"],
-                    "confidence": classification["confidence"],
-                    "existing_tags": entry["tags"],
+                    "note_id": note["noteId"],
+                    "sentence": text,
+                    "tags": sorted(tags),
+                    "picture_filename": picture_filename,
                 }
             )
 
+        classifications = classify_note_entries(note_entries, args)
+
+        tag_plan = plan_tag_updates(note_entries, classifications, args.tag, args.sfw_tag)
+
         report = {
             "query": args.query,
-            "tag": args.tag,
+            "nsfw_tag": args.tag,
+            "sfw_tag": args.sfw_tag,
             "backend": args.backend,
             "total_notes": total_notes,
             "unique_sentences": len({entry["sentence"] for entry in note_entries}),
-            "existing_tagged_notes": existing_tagged,
-            "matched_unique_sentences": len(matched_sentences),
-            "matched_note_count": len(note_ids_to_tag),
-            "matches": sorted(matches, key=lambda item: (item["sentence"], item["note_id"])),
+            "notes_with_picture": notes_with_picture,
+            "existing_nsfw_tagged_notes": existing_nsfw_tagged,
+            "existing_sfw_tagged_notes": existing_sfw_tagged,
+            "matched_unique_sentences": len(tag_plan["matched_sentences"]),
+            "matched_note_count": len(tag_plan["nsfw_note_ids"]),
+            "safe_unique_sentences": len(tag_plan["safe_sentences"]),
+            "safe_note_count": len(tag_plan["sfw_note_ids"]),
+            "matches": tag_plan["matches"],
         }
         if args.backend == "codex":
             report["codex_model"] = args.codex_model
             report["codex_fallback_models"] = args.codex_fallback_models
             report["codex_batch_size"] = args.codex_batch_size
             report["codex_reasoning_effort"] = args.codex_reasoning_effort
+            report["codex_image_field"] = args.codex_image_field
+            report["codex_images_enabled"] = not args.no_codex_images
             report["codex_models_used"] = sorted({item["model"] for item in classifications if item.get("model")})
 
         if args.report_json:
@@ -1357,13 +1677,18 @@ def main():
             json.dumps(
                 {
                     "query": report["query"],
-                    "tag": report["tag"],
+                    "nsfw_tag": report["nsfw_tag"],
+                    "sfw_tag": report["sfw_tag"],
                     "backend": report["backend"],
                     "total_notes": report["total_notes"],
                     "unique_sentences": report["unique_sentences"],
-                    "existing_tagged_notes": report["existing_tagged_notes"],
+                    "notes_with_picture": report["notes_with_picture"],
+                    "existing_nsfw_tagged_notes": report["existing_nsfw_tagged_notes"],
+                    "existing_sfw_tagged_notes": report["existing_sfw_tagged_notes"],
                     "matched_unique_sentences": report["matched_unique_sentences"],
                     "matched_note_count": report["matched_note_count"],
+                    "safe_unique_sentences": report["safe_unique_sentences"],
+                    "safe_note_count": report["safe_note_count"],
                     "sample_matches": [
                         {
                             "note_id": item["note_id"],
@@ -1372,6 +1697,7 @@ def main():
                             "reasons": item["reasons"],
                             "confidence": item["confidence"],
                             "existing_tags": item["existing_tags"],
+                            "picture_filename": item["picture_filename"],
                         }
                         for item in report["matches"][:25]
                     ],
@@ -1382,9 +1708,21 @@ def main():
         )
 
         if args.apply:
-            if note_ids_to_tag:
-                invoke(args.url, "addTags", notes=note_ids_to_tag, tags=args.tag)
-            print(json.dumps({"applied_tag": args.tag, "tagged_note_count": len(note_ids_to_tag)}, ensure_ascii=False))
+            if tag_plan["nsfw_note_ids"]:
+                invoke(args.url, "addTags", notes=tag_plan["nsfw_note_ids"], tags=args.tag)
+            if tag_plan["sfw_note_ids"]:
+                invoke(args.url, "addTags", notes=tag_plan["sfw_note_ids"], tags=args.sfw_tag)
+            print(
+                json.dumps(
+                    {
+                        "applied_nsfw_tag": args.tag,
+                        "nsfw_tagged_note_count": len(tag_plan["nsfw_note_ids"]),
+                        "applied_sfw_tag": args.sfw_tag,
+                        "sfw_tagged_note_count": len(tag_plan["sfw_note_ids"]),
+                    },
+                    ensure_ascii=False,
+                )
+            )
 
             if not args.no_sync_after_apply:
                 try:
@@ -1395,6 +1733,9 @@ def main():
                         f"{exc}. Local tags may already be applied."
                     ) from exc
                 print(json.dumps({"sync_after_apply": True, "sync_result": "ok"}, ensure_ascii=False))
+
+            if args.checkpoint_json is not None:
+                args.checkpoint_json.unlink(missing_ok=True)
         return 0
     except RuntimeError as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False, indent=2))

@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the Kiku Anki NSFW tagger once a day
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=30m
+Unit=anitools-anki-kiku-nsfw.service
+
+[Install]
+WantedBy=timers.target

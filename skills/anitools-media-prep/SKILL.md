@@ -5,7 +5,7 @@ description: Prepare anime and subtitle files with `anitools.py`. Use when Codex
 
 # Anitools Media Prep
 
-Use `anitools.py` as a small-command toolbox. Prefer inspectable steps over one-shot workflows, keep source media untouched, and write JSON reports when later steps may need to inspect results.
+Use `anitools.py` as a small-command toolbox. Prefer inspectable steps over one-shot workflows, keep source media untouched, and write JSON reports only while they are still useful for resume or inspection.
 
 ## Resolve the Tool
 
@@ -19,14 +19,15 @@ Use `anitools.py` as a small-command toolbox. Prefer inspectable steps over one-
 
 ## Default Workflow
 
-1. Convert media with `convert-chrome` into a separate folder such as `Chrome AAC`.
+1. Convert media with `convert-chrome` directly into `Player Ready` when you want a single drag-and-drop folder, or into `Chrome AAC` as an intermediate step when requested.
 2. If the user did not provide a Jimaku entry id or URL, search Jimaku for the title first and select the best matching entry.
 3. Inspect Jimaku with `list-jimaku --json` before downloading when the entry may contain multiple subtitle sets or messy names.
-4. Download subtitles into a separate folder with `download-jimaku`; prefer `--output-json`.
-5. Pair videos and subtitles with `pair-subtitles` into the final drag-and-drop folder.
+4. Download subtitles with `download-jimaku`; when running single-folder mode, write to the same `Player Ready` folder used by `convert-chrome`.
+5. Pair videos and subtitles with `pair-subtitles` into the final drag-and-drop folder. In single-folder mode, set both `--video-dir` and `--subtitle-dir` to `Player Ready` and keep `--output-dir` as `Player Ready`.
 6. Sync subtitles with `sync-subtitles`; let `auto` choose timed-reference alignment first and AI fallback second, then inspect the sync report before treating the result as final.
 7. Use `measure-offsets` plus `retime-srt --offsets-json` only when the user explicitly wants a constant-shift workflow or when debugging sync quality.
 8. Re-run only the failed or ambiguous step instead of restarting the whole workflow.
+9. After the final folder is complete and the user does not want to keep run artifacts, delete generated checkpoint JSON, report JSON, and temporary progress logs for that run.
 
 ## Resume Strategy
 
@@ -36,10 +37,17 @@ Use `anitools.py` as a small-command toolbox. Prefer inspectable steps over one-
 - Keep the arguments the same when reusing a checkpoint file; if the step configuration changes, start a new checkpoint file.
 - For `retime-srt`, treat the checkpoint file as required for safe resume; otherwise a rerun can double-shift subtitles.
 - Keep one human-readable progress log such as `media-prep-progress.md` in the working folder and append a short note after each command run.
+- Treat checkpoint files, report JSON, and progress logs as temporary run artifacts unless the user explicitly wants them preserved.
+
+## Completion Cleanup
+
+- Once the requested media-prep run is fully complete, remove step artifacts such as `*-checkpoint.json`, report JSON like `jimaku-download.json`, `pair-report.json`, `sync-report.json`, and any temporary progress log for that run unless the user asked to keep them.
+- Do not delete artifacts when the run is incomplete, when the user still plans to resume a step, or when sync/debugging results still need inspection.
+- In single-folder mode, cleanup should leave the final `Player Ready` media and subtitle files intact and remove only the temporary bookkeeping files.
 
 ## Operating Rules
 
-- Prefer separate folders such as `Chrome AAC`, `Japanese SRT`, and `Player Ready`.
+- Prefer single-folder mode for a single `Player Ready` result when names allow. If needed, still use `Chrome AAC` + `Japanese SRT` as explicit intermediate folders.
 - Prefer searching Jimaku with the API when only a title, folder name, or release name is available; derive a clean query from the media title before asking the user for an entry id.
 - When searching Jimaku, prefer entries whose movie/series flags match the source media and whose English, Romaji, or Japanese names clearly match the title.
 - Prefer `list-jimaku` plus `download-jimaku --episode` or `--exact-name` over broad downloads when the Jimaku entry is ambiguous.
@@ -49,8 +57,9 @@ Use `anitools.py` as a small-command toolbox. Prefer inspectable steps over one-
 - If a folder contains non-numeric OVA or special names alongside numbered episodes, pair the numbered episodes first with `--video-pattern` plus episode regex overrides, then copy unmatched specials into `Player Ready` separately and note any missing subtitle coverage.
 - Prefer `--output-json` on commands that support it so later steps can inspect machine-readable artifacts.
 - Prefer a matching `--checkpoint-json` file next to each machine-readable report.
+- Remove those machine-readable artifacts after a successful completed run unless the user wants to keep them for audit or resume purposes.
 - Use `--link-mode hardlink` only when source and destination are on the same volume and the user wants space savings.
-- Keep the converted media and downloaded subtitles in separate intermediate folders until pairing is correct.
+- Keep one-file-per-episode outputs paired in the same folder when requested; otherwise keep converted media and downloaded subtitles in separate intermediate folders until pairing is correct.
 - On Windows terminals, prefer redirecting `list-jimaku --json` output to a UTF-8 file or setting `PYTHONIOENCODING=utf-8` when the results may contain Japanese text.
 - Prefer `sync-subtitles` over `measure-offsets` for user-facing sync work because it can use `alass` with timed text references and fall back to a local Whisper backend when only image subtitles are available.
 - Do not treat a movie as unsyncable just because its Japanese subtitle track is PGS or another image format; inspect all embedded subtitle streams because a different timed text track can still be a valid reference for `alass`.

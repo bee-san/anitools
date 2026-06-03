@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the Kiku furigana-plain fixer once a day
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=45m
+Unit=anitools-anki-kiku-furigana-plain.service
+
+[Install]
+WantedBy=timers.target

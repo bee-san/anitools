@@ -43,8 +43,8 @@ Example:
 
 ```powershell
 python .\anitools.py pair-subtitles `
-  --video-dir ".\Chrome AAC" `
-  --subtitle-dir ".\Japanese SRT" `
+  --video-dir ".\Player Ready" `
+  --subtitle-dir ".\Player Ready" `
   --output-dir ".\Player Ready" `
   --checkpoint-json ".\pair-checkpoint.json" `
   --max-items 25
@@ -77,14 +77,14 @@ Codex should then run the small commands in order instead of one giant pipeline:
 6. `measure-offsets`
 7. `retime-srt`
 
-It should keep intermediate folders such as `Chrome AAC`, `Japanese SRT`, and `Player Ready`, plus checkpoint files and a short progress log like `media-prep-progress.md`.
+It should keep a single `Player Ready` output folder unless you explicitly request separate intermediate folders, plus checkpoint files and a short progress log like `media-prep-progress.md`.
 
 Example Codex prompt for a full run:
 
 ```text
 Use $anitools-media-prep on "E:\Anime\Naruto".
-Convert the MKVs to Chrome-friendly AAC in "E:\Anime\Naruto\Chrome AAC".
-Inspect Jimaku entry 9430, download the Japanese SRT files into "E:\Anime\Naruto\Japanese SRT",
+Convert the MKVs to Chrome-friendly AAC in "E:\Anime\Naruto\Player Ready".
+Inspect Jimaku entry 9430, download the subtitles into "E:\Anime\Naruto\Player Ready",
 pair subtitles beside the matching episodes in "E:\Anime\Naruto\Player Ready",
 sync the subtitles with `sync-subtitles`, and keep per-step checkpoint JSON files plus a progress log.
 Use chunked runs of 25 episodes so the work can resume safely if interrupted.
@@ -103,7 +103,7 @@ Example Codex prompt if you already have subtitles and only want cleanup plus sy
 ```text
 Use $anitools-media-prep on "E:\Anime\Naruto".
 Skip Jimaku download.
-Pair the existing subtitles beside the episodes in "E:\Anime\Naruto\Player Ready",
+Pair from "E:\Anime\Naruto\Player Ready" to "E:\Anime\Naruto\Player Ready",
 run `sync-subtitles`, and keep checkpoint JSON files.
 ```
 
@@ -123,7 +123,7 @@ This keeps the first video stream, all audio streams, all subtitle streams, chap
 ```powershell
 python .\anitools.py convert-chrome `
   --input-dir "E:\Summer Pockets S01 1080p WEBRip DD+ x265-EMBER" `
-  --output-dir "E:\Summer Pockets S01 1080p WEBRip DD+ x265-EMBER\Chrome AAC" `
+  --output-dir "E:\Summer Pockets S01 1080p WEBRip DD+ x265-EMBER\Player Ready" `
   --checkpoint-json ".\convert-checkpoint.json" `
   --overwrite
 ```
@@ -159,7 +159,7 @@ Default preset is the `WEBRip.Netflix.ja[cc]` style we used here.
 ```powershell
 python .\anitools.py download-jimaku `
   --entry 9430 `
-  --output-dir "E:\Summer Pockets S01 1080p WEBRip DD+ x265-EMBER\Japanese SRT" `
+  --output-dir "E:\Summer Pockets S01 1080p WEBRip DD+ x265-EMBER\Player Ready" `
   --overwrite
 ```
 
@@ -184,7 +184,7 @@ You can also override the built-in filter:
 python .\anitools.py download-jimaku `
   --entry https://jimaku.cc/entry/9430 `
   --filter-regex "^Summer\.Pockets\.S01E\d{2}.*\.srt$" `
-  --output-dir ".\subs"
+  --output-dir "E:\Summer Pockets S01 1080p WEBRip DD+ x265-EMBER\Player Ready"
 ```
 
 ### 4. Pair Subtitles Beside Episodes
@@ -193,8 +193,8 @@ This is the AI-friendly cleanup step for "episode 1 gets subtitle 1". It renames
 
 ```powershell
 python .\anitools.py pair-subtitles `
-  --video-dir "E:\Summer Pockets S01 1080p WEBRip DD+ x265-EMBER\Chrome AAC" `
-  --subtitle-dir "E:\Summer Pockets S01 1080p WEBRip DD+ x265-EMBER\Japanese SRT" `
+  --video-dir "E:\Summer Pockets S01 1080p WEBRip DD+ x265-EMBER\Player Ready" `
+  --subtitle-dir "E:\Summer Pockets S01 1080p WEBRip DD+ x265-EMBER\Player Ready" `
   --output-dir "E:\Summer Pockets S01 1080p WEBRip DD+ x265-EMBER\Player Ready" `
   --checkpoint-json ".\pair-checkpoint.json" `
   --output-json ".\pair-report.json" `
@@ -290,8 +290,8 @@ Notes:
 
 ```powershell
 python .\anitools.py assemble-player-ready `
-  --video-dir "E:\Summer Pockets S01 1080p WEBRip DD+ x265-EMBER\Chrome AAC" `
-  --subtitle-dir "E:\Summer Pockets S01 1080p WEBRip DD+ x265-EMBER\Japanese SRT" `
+  --video-dir "E:\Summer Pockets S01 1080p WEBRip DD+ x265-EMBER\Player Ready" `
+  --subtitle-dir "E:\Summer Pockets S01 1080p WEBRip DD+ x265-EMBER\Player Ready" `
   --output-dir "E:\Summer Pockets S01 1080p WEBRip DD+ x265-EMBER\Player Ready" `
   --checkpoint-json ".\assemble-checkpoint.json" `
   --overwrite
@@ -310,11 +310,12 @@ python .\anitools.py assemble-player-ready `
 ## Summer Pockets Workflow
 
 This is the AI-first sequence with separate inspection and cleanup steps:
+Use one `Player Ready` folder for both media and subtitles in this example unless you intentionally want split intermediates.
 
 ```powershell
 python .\anitools.py convert-chrome `
   --input-dir "E:\Summer Pockets S01 1080p WEBRip DD+ x265-EMBER" `
-  --output-dir "E:\Summer Pockets S01 1080p WEBRip DD+ x265-EMBER\Chrome AAC" `
+  --output-dir "E:\Summer Pockets S01 1080p WEBRip DD+ x265-EMBER\Player Ready" `
   --checkpoint-json ".\convert-checkpoint.json" `
   --overwrite
 
@@ -325,14 +326,14 @@ python .\anitools.py list-jimaku `
 
 python .\anitools.py download-jimaku `
   --entry 9430 `
-  --output-dir "E:\Summer Pockets S01 1080p WEBRip DD+ x265-EMBER\Japanese SRT" `
+  --output-dir "E:\Summer Pockets S01 1080p WEBRip DD+ x265-EMBER\Player Ready" `
   --checkpoint-json ".\download-checkpoint.json" `
   --output-json ".\jimaku-download.json" `
   --overwrite
 
 python .\anitools.py pair-subtitles `
-  --video-dir "E:\Summer Pockets S01 1080p WEBRip DD+ x265-EMBER\Chrome AAC" `
-  --subtitle-dir "E:\Summer Pockets S01 1080p WEBRip DD+ x265-EMBER\Japanese SRT" `
+  --video-dir "E:\Summer Pockets S01 1080p WEBRip DD+ x265-EMBER\Player Ready" `
+  --subtitle-dir "E:\Summer Pockets S01 1080p WEBRip DD+ x265-EMBER\Player Ready" `
   --output-dir "E:\Summer Pockets S01 1080p WEBRip DD+ x265-EMBER\Player Ready" `
   --checkpoint-json ".\pair-checkpoint.json" `
   --output-json ".\pair-report.json" `
@@ -353,6 +354,43 @@ python .\anitools.py retime-srt `
   --subtitle-dir "E:\Summer Pockets S01 1080p WEBRip DD+ x265-EMBER\Player Ready" `
   --checkpoint-json ".\retime-checkpoint.json" `
   --offsets-json ".\offsets.json"
+```
+
+## Senpai Single-Folder Run
+
+```bash
+ROOT="$HOME/data/Senpai.Is.an.Otokonoko.S01.1080p.BluRay.10-Bit.FLAC2.0.x265-YURASUKA"
+
+python ./anitools.py convert-chrome \
+  --input-dir "$ROOT" \
+  --output-dir "$ROOT/Player Ready" \
+  --checkpoint-json "$ROOT/convert-checkpoint.json" \
+  --overwrite
+
+python ./anitools.py list-jimaku \
+  --entry 5975 \
+  --json > "$ROOT/jimaku-files.json"
+
+python ./anitools.py download-jimaku \
+  --entry 5975 \
+  --output-dir "$ROOT/Player Ready" \
+  --preset webrip-netflix-ja-cc \
+  --checkpoint-json "$ROOT/download-checkpoint.json" \
+  --output-json "$ROOT/jimaku-download.json" \
+  --overwrite
+
+python ./anitools.py pair-subtitles \
+  --video-dir "$ROOT/Player Ready" \
+  --subtitle-dir "$ROOT/Player Ready" \
+  --output-dir "$ROOT/Player Ready" \
+  --checkpoint-json "$ROOT/pair-checkpoint.json" \
+  --output-json "$ROOT/pair-report.json" \
+  --overwrite
+
+python ./anitools.py sync-subtitles \
+  --media-dir "$ROOT/Player Ready" \
+  --checkpoint-json "$ROOT/sync-checkpoint.json" \
+  --output-json "$ROOT/sync-report.json"
 ```
 
 ## Limitations

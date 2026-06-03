@@ -1,0 +1,12 @@
+[Unit]
+Description=Tag NSFW Kiku Anki notes
+ConditionPathExists=/home/bee/Documents/src/github/anitools/scripts/anki_kiku_nsfw.py
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/bee/Documents/src/github/anitools
+Environment=PATH=/home/bee/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment="ANKI_KIKU_NSFW_QUERY=note:Kiku -tag:NSFW -tag:SFW"
+EnvironmentFile=-%h/.config/anitools/anki-kiku-nsfw.env
+ExecStart=/home/bee/Documents/src/github/anitools/scripts/run_anki_kiku_nsfw_daily.sh
+SuccessExitStatus=75

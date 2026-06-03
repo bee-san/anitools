@@ -1,0 +1,12 @@
+[Unit]
+Description=Fix Kiku ExpressionFurigana to furigana-plain
+ConditionPathExists=/home/bee/Documents/src/github/anitools/scripts/anki_kiku_furigana_plain.py
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/bee/Documents/src/github/anitools
+Environment=PATH=/home/bee/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment="ANKI_KIKU_FURIGANA_PLAIN_QUERY=note:Kiku"
+EnvironmentFile=-%h/.config/anitools/anki-kiku-furigana-plain.env
+ExecStart=/home/bee/Documents/src/github/anitools/scripts/run_anki_kiku_furigana_plain_daily.sh
+SuccessExitStatus=75

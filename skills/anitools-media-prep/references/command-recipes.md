@@ -6,9 +6,8 @@ Use these templates with the resolved `anitools.py` path.
 
 - `TOOL`: `python <path-to-anitools.py>`
 - `SOURCE_DIR`: folder containing the original MKVs
-- `CHROME_DIR`: converted output folder, typically `Chrome AAC`
-- `SUB_DIR`: downloaded subtitles folder, typically `Japanese SRT`
-- `FINAL_DIR`: drag-and-drop folder, typically `Player Ready`
+- `WORK_DIR`: converted-media + subtitle output folder, typically `Player Ready`
+- `FINAL_DIR`: drag-and-drop folder, typically `Player Ready` (often same as `WORK_DIR`)
 - `ENTRY`: Jimaku entry id or full Jimaku entry URL
 - `QUERY`: cleaned title used to search Jimaku when no entry URL is known
 
@@ -20,6 +19,8 @@ For long jobs, keep these files in the working directory:
 - one report JSON when the command supports it
 - one text log such as `media-prep-progress.md`
 - reuse a checkpoint file only with the same command arguments; start a new checkpoint if the step configuration changes
+
+These files are temporary run artifacts. After the final folder is complete and you do not need resume/debug state anymore, delete the checkpoint JSON, report JSON, and progress log for that run.
 
 Append short log entries such as:
 
@@ -33,7 +34,7 @@ Append short log entries such as:
 ```powershell
 python .\anitools.py convert-chrome `
   --input-dir "<SOURCE_DIR>" `
-  --output-dir "<CHROME_DIR>" `
+  --output-dir "<WORK_DIR>" `
   --checkpoint-json ".\convert-checkpoint.json" `
   --overwrite
 ```
@@ -43,7 +44,7 @@ Chunk a large run:
 ```powershell
 python .\anitools.py convert-chrome `
   --input-dir "<SOURCE_DIR>" `
-  --output-dir "<CHROME_DIR>" `
+  --output-dir "<WORK_DIR>" `
   --checkpoint-json ".\convert-checkpoint.json" `
   --max-items 25
 ```
@@ -92,7 +93,7 @@ Download the full filtered set:
 ```powershell
 python .\anitools.py download-jimaku `
   --entry "<ENTRY>" `
-  --output-dir "<SUB_DIR>" `
+  --output-dir "<WORK_DIR>" `
   --checkpoint-json ".\download-checkpoint.json" `
   --output-json ".\jimaku-download.json" `
   --overwrite
@@ -103,7 +104,7 @@ Download specific episodes:
 ```powershell
 python .\anitools.py download-jimaku `
   --entry "<ENTRY>" `
-  --output-dir "<SUB_DIR>" `
+  --output-dir "<WORK_DIR>" `
   --episode 1 `
   --episode 2 `
   --checkpoint-json ".\download-checkpoint.json" `
@@ -116,7 +117,7 @@ Force an exact Jimaku filename:
 ```powershell
 python .\anitools.py download-jimaku `
   --entry "<ENTRY>" `
-  --output-dir "<SUB_DIR>" `
+  --output-dir "<WORK_DIR>" `
   --exact-name "<exact-jimaku-file-name.srt>" `
   --overwrite
 ```
@@ -127,9 +128,9 @@ This produces the drag-and-drop folder with `episode.mkv` beside `episode.srt`.
 
 ```powershell
 python .\anitools.py pair-subtitles `
-  --video-dir "<CHROME_DIR>" `
-  --subtitle-dir "<SUB_DIR>" `
-  --output-dir "<FINAL_DIR>" `
+  --video-dir "<WORK_DIR>" `
+  --subtitle-dir "<WORK_DIR>" `
+  --output-dir "<WORK_DIR>" `
   --checkpoint-json ".\pair-checkpoint.json" `
   --output-json ".\pair-report.json" `
   --overwrite
@@ -229,8 +230,8 @@ Use this only when filenames already match and no episode-based cleanup is neede
 
 ```powershell
 python .\anitools.py assemble-player-ready `
-  --video-dir "<CHROME_DIR>" `
-  --subtitle-dir "<SUB_DIR>" `
+  --video-dir "<WORK_DIR>" `
+  --subtitle-dir "<WORK_DIR>" `
   --output-dir "<FINAL_DIR>" `
   --checkpoint-json ".\assemble-checkpoint.json" `
   --overwrite
