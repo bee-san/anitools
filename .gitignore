@@ -1,7 +1,14 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.test_tmp/
 tmp/
+.venv/
 .anjapienv
 .codex
 .agents/
+
+# Local secrets/config
+.env
+.env.*
+!.env.example

@@ -57,6 +57,16 @@ Run the same command again later with the same checkpoint file to continue where
 - Python 3.10+
 - `ffmpeg` on `PATH`
 
+## Local Jimaku API key
+
+Jimaku commands automatically load a repo-local `.env` file if present. Keep this file local; it is ignored by git.
+
+```bash
+JIMAKU_API_KEY='your-jimaku-key'
+```
+
+Existing shell environment values win over `.env`, so you can override the local file for one command by exporting `JIMAKU_API_KEY` before running `anitools.py`.
+
 ## Using From Codex
 
 If you want Codex to point at an anime folder and do the workflow for you, open this repo in Codex and ask it to use the `anitools-media-prep` skill.
