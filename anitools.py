@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import hashlib
 import html
 import importlib.util
 import json
@@ -22,6 +23,11 @@ from statistics import median
 
 
 JIMAKU_BASE_URL = "https://jimaku.cc"
+MEDIA_HYGIENE_ROOT = Path("/Volumes/data/.media-hygiene/anitools")
+PLAYER_READY_RECORD_FILENAME = "ANITOOLS_PLAYER_READY.txt"
+PLAYER_READY_LOG_FILENAME = "player-ready-runs.jsonl"
+PLAYER_READY_LOCK_DIRNAME = "locks"
+REDACTED_VALUE = "[REDACTED]"
 
 
 def parse_dotenv_value(value: str) -> str:
@@ -334,6 +340,240 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+def json_safe_value(value: object) -> object:
+    if isinstance(value, Path):
+        return normalize_path_string(str(value))
+    if isinstance(value, dict):
+        return {str(key): json_safe_value(item) for key, item in value.items()}
+    if isinstance(value, tuple):
+        return [json_safe_value(item) for item in value]
+    if isinstance(value, list):
+        return [json_safe_value(item) for item in value]
+    if isinstance(value, set):
+        return [json_safe_value(item) for item in sorted(value, key=repr)]
+    return value
+
+
+def stable_json_dumps(payload: object) -> str:
+    return json.dumps(json_safe_value(payload), sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def read_json_object(path: Path) -> dict[str, object] | None:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise SystemExit(f"Invalid JSON in {path}: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise SystemExit(f"Expected a JSON object in {path}")
+    return payload
+
+
+def command_argument_snapshot(args: argparse.Namespace) -> dict[str, object]:
+    pathish_keys = {
+        "anime_root",
+        "backup_dir",
+        "central_log_dir",
+        "checkpoint_json",
+        "input_dir",
+        "media_dir",
+        "offsets_json",
+        "output_dir",
+        "record_file",
+        "subtitle_dir",
+        "temp_dir",
+        "video_dir",
+    }
+    payload: dict[str, object] = {}
+    for key, value in vars(args).items():
+        if key == "func" or value is None:
+            continue
+        if re.search(r"(secret|token|password|api[_-]?key)", key, re.IGNORECASE):
+            payload[key] = REDACTED_VALUE
+        elif key in pathish_keys:
+            payload[key] = normalize_path_string(str(value))
+        else:
+            payload[key] = json_safe_value(value)
+    return payload
+
+
+def repo_version_info() -> dict[str, object]:
+    repo_root = Path(__file__).resolve().parent
+    if not (repo_root / ".git").exists():
+        return {"source": "filesystem"}
+
+    def git_output(command: list[str]) -> str | None:
+        result = subprocess.run(
+            ["git", *command],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if result.returncode != 0:
+            return None
+        output = result.stdout.strip()
+        return output or None
+
+    sha = git_output(["rev-parse", "HEAD"])
+    describe = git_output(["describe", "--always", "--dirty", "--tags"])
+    status = git_output(["status", "--porcelain"])
+    info: dict[str, object] = {"source": "git"}
+    if sha is not None:
+        info["sha"] = sha
+        info["short_sha"] = sha[:12]
+    if describe is not None:
+        info["describe"] = describe
+    if status is not None:
+        info["dirty"] = bool(status)
+    return info
+
+
+def media_hygiene_root(log_dir_value: str | None = None) -> Path:
+    return Path(log_dir_value).expanduser() if log_dir_value else MEDIA_HYGIENE_ROOT
+
+
+def record_file_path(anime_root: Path, record_file_value: str | None = None) -> Path:
+    if record_file_value:
+        return Path(record_file_value).expanduser().resolve(strict=False)
+    return anime_root / PLAYER_READY_RECORD_FILENAME
+
+
+def title_lock_id(anime_root: Path) -> str:
+    canonical_root = str(anime_root.resolve(strict=False))
+    digest = hashlib.sha256(canonical_root.encode("utf-8")).hexdigest()[:12]
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", anime_root.name).strip("._-") or "anime"
+    return f"{slug}-{digest}"
+
+
+def lock_dir_path(log_root: Path, anime_root: Path) -> Path:
+    return log_root / PLAYER_READY_LOCK_DIRNAME / f"{title_lock_id(anime_root)}.lock"
+
+
+def is_process_alive(pid: object) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def acquire_directory_lock(lock_dir: Path, owner_payload: dict[str, object]) -> Path:
+    lock_dir.parent.mkdir(parents=True, exist_ok=True)
+    while True:
+        try:
+            lock_dir.mkdir()
+        except FileExistsError:
+            existing_owner = read_json_object(lock_dir / "owner.json")
+            if existing_owner is not None and is_process_alive(existing_owner.get("pid")):
+                owner_title = existing_owner.get("anime_title") or existing_owner.get("title") or "this title"
+                owner_pid = existing_owner.get("pid")
+                owner_task = existing_owner.get("task_id") or "unknown task"
+                raise SystemExit(
+                    f"Another run is already processing {owner_title} (pid {owner_pid}, task {owner_task}); "
+                    f"lock: {lock_dir}"
+                )
+            shutil.rmtree(lock_dir, ignore_errors=True)
+            continue
+        break
+    write_json_file(lock_dir / "owner.json", owner_payload)
+    return lock_dir
+
+
+def release_directory_lock(lock_dir: Path | None) -> None:
+    if lock_dir is not None:
+        shutil.rmtree(lock_dir, ignore_errors=True)
+
+
+def append_jsonl_file(path: Path, payload: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = stable_json_dumps(payload) + "\n"
+    fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o644)
+    try:
+        os.write(fd, line.encode("utf-8"))
+    finally:
+        os.close(fd)
+
+
+def player_ready_record_matches(
+    record: dict[str, object],
+    run_fingerprint: str,
+    expected_outputs: list[dict[str, object]],
+) -> bool:
+    if record.get("status") != "completed":
+        return False
+    if record.get("run_fingerprint") != run_fingerprint:
+        return False
+    if json_safe_value(record.get("planned_outputs")) != json_safe_value(expected_outputs):
+        return False
+    for item in expected_outputs:
+        destination = item.get("destination")
+        if not isinstance(destination, Path) and not isinstance(destination, str):
+            return False
+        if not Path(str(destination)).exists():
+            return False
+    return True
+
+
+def build_player_ready_record(
+    *,
+    anime_root: Path,
+    record_path: Path,
+    central_log_path: Path,
+    lock_path: Path,
+    started_at: str,
+    completed_at: str,
+    run_fingerprint: str,
+    args: argparse.Namespace,
+    planned_outputs: list[dict[str, object]],
+    source_summary: dict[str, object],
+    output_file_counts: dict[str, int],
+    validation_status: str,
+    validation_checks: list[dict[str, object]],
+) -> dict[str, object]:
+    return {
+        "schema_version": 1,
+        "command": "assemble-player-ready",
+        "stage": "player-ready",
+        "status": "completed",
+        "anime_title": anime_root.name,
+        "anime_root": normalize_path_string(str(anime_root)),
+        "record_path": normalize_path_string(str(record_path)),
+        "central_log_path": normalize_path_string(str(central_log_path)),
+        "lock_path": normalize_path_string(str(lock_path)),
+        "started_at": started_at,
+        "completed_at": completed_at,
+        "run_fingerprint": run_fingerprint,
+        "task_id": os.environ.get("HERMES_KANBAN_TASK"),
+        "workspace": os.environ.get("HERMES_KANBAN_WORKSPACE"),
+        "git": repo_version_info(),
+        "command_args": command_argument_snapshot(args),
+        "source_paths": {
+            "video_dir": normalize_path_string(args.video_dir),
+            "subtitle_dir": normalize_path_string(args.subtitle_dir),
+        },
+        "output_paths": {
+            "player_ready_dir": normalize_path_string(args.output_dir),
+            "record_file": normalize_path_string(str(record_path)),
+        },
+        "source_summary": json_safe_value(source_summary),
+        "output_file_counts": json_safe_value(output_file_counts),
+        "planned_outputs": json_safe_value(planned_outputs),
+        "validation": {
+            "status": validation_status,
+            "checks": json_safe_value(validation_checks),
+        },
+        "promotion_manifest_path": None,
+        "quarantine_manifest_path": None,
+    }
+
+
 def write_json_file(path: Path, payload: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
@@ -564,15 +804,21 @@ def same_path(left: Path, right: Path) -> bool:
         return False
 
 
-def place_file(source: Path, dest: Path, link_mode: str, overwrite: bool) -> str:
+def place_file(source: Path, dest: Path, link_mode: str, overwrite: bool, *, plan: bool = False) -> str:
     if same_path(source, dest):
-        print(f"KEEP {dest.name}")
+        print(f"{'PLAN ' if plan else ''}KEEP {dest.name}")
         return "keep"
     if dest.exists():
         if not overwrite:
-            print(f"SKIP {dest.name}")
+            print(f"{'PLAN ' if plan else ''}SKIP {dest.name}")
             return "skip"
+        if plan:
+            print(f"PLAN REPLACE {source} -> {dest}")
+            return link_mode
         dest.unlink()
+    elif plan:
+        print(f"PLAN ADD {source} -> {dest}")
+        return link_mode
     print(f"ADD {source} -> {dest}")
     if link_mode == "copy":
         shutil.copy2(source, dest)
@@ -1217,10 +1463,11 @@ def best_shift_with_score(
 
 
 def command_convert_chrome(args: argparse.Namespace) -> int:
-    ffmpeg = ensure_tool("ffmpeg")
+    ffmpeg = "ffmpeg" if args.plan else ensure_tool("ffmpeg")
     input_dir = Path(args.input_dir)
     output_dir = Path(args.output_dir) if args.output_dir else input_dir / "Chrome AAC"
-    output_dir.mkdir(parents=True, exist_ok=True)
+    if not args.plan:
+        output_dir.mkdir(parents=True, exist_ok=True)
     checkpoint_path, checkpoint_state = load_checkpoint(
         args.checkpoint_json,
         "convert-chrome",
@@ -1250,16 +1497,17 @@ def command_convert_chrome(args: argparse.Namespace) -> int:
             continue
         if dest.exists() and not args.overwrite:
             print(f"SKIP {dest.name}")
-            save_checkpoint(
-                checkpoint_path,
-                checkpoint_state,
-                key,
-                {
-                    "source": str(source),
-                    "destination": str(dest),
-                    "result": "skipped-existing",
-                },
-            )
+            if not args.plan:
+                save_checkpoint(
+                    checkpoint_path,
+                    checkpoint_state,
+                    key,
+                    {
+                        "source": str(source),
+                        "destination": str(dest),
+                        "result": "skipped-existing",
+                    },
+                )
             continue
         ffmpeg_overwrite_flag = "-y" if args.overwrite else "-n"
         cmd = [
@@ -1289,17 +1537,20 @@ def command_convert_chrome(args: argparse.Namespace) -> int:
             args.audio_bitrate,
             str(dest),
         ]
-        run(cmd)
-        save_checkpoint(
-            checkpoint_path,
-            checkpoint_state,
-            key,
-            {
-                "source": str(source),
-                "destination": str(dest),
-                "result": "converted",
-            },
-        )
+        if args.plan:
+            print(f"PLAN CONVERT {source} -> {dest}")
+        else:
+            run(cmd)
+            save_checkpoint(
+                checkpoint_path,
+                checkpoint_state,
+                key,
+                {
+                    "source": str(source),
+                    "destination": str(dest),
+                    "result": "converted",
+                },
+            )
         processed_count += 1
         if reached_max_items(args.max_items, processed_count):
             print(
@@ -1338,7 +1589,8 @@ def command_list_jimaku(args: argparse.Namespace) -> int:
 def command_download_jimaku(args: argparse.Namespace) -> int:
     entry_url = normalize_jimaku_entry(args.entry)
     output_dir = Path(args.output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
+    if not args.plan:
+        output_dir.mkdir(parents=True, exist_ok=True)
     checkpoint_path, checkpoint_state = load_checkpoint(
         args.checkpoint_json,
         "download-jimaku",
@@ -1427,7 +1679,8 @@ def command_download_jimaku(args: argparse.Namespace) -> int:
                     "status": "resumed",
                 }
             )
-            maybe_write_json_file(args.output_json, report)
+            if not args.plan:
+                maybe_write_json_file(args.output_json, report)
             continue
         if destination.exists() and not args.overwrite:
             print(f"SKIP {destination.name}")
@@ -1437,12 +1690,13 @@ def command_download_jimaku(args: argparse.Namespace) -> int:
                 "destination": str(destination),
                 "result": "skipped-existing",
             }
-            save_checkpoint(
-                checkpoint_path,
-                checkpoint_state,
-                key,
-                payload,
-            )
+            if not args.plan:
+                save_checkpoint(
+                    checkpoint_path,
+                    checkpoint_state,
+                    key,
+                    payload,
+                )
             report.append(
                 {
                     "name": item["name"],
@@ -1451,30 +1705,35 @@ def command_download_jimaku(args: argparse.Namespace) -> int:
                     "status": "skipped",
                 }
             )
-            maybe_write_json_file(args.output_json, report)
+            if not args.plan:
+                maybe_write_json_file(args.output_json, report)
             continue
-        print(f"DOWNLOAD {item['name']} -> {destination.name}")
-        download_file(str(item["url"]), destination)
-        save_checkpoint(
-            checkpoint_path,
-            checkpoint_state,
-            key,
-            {
-                "name": item["name"],
-                "episode": episode,
-                "destination": str(destination),
-                "result": "downloaded",
-            },
-        )
+        if args.plan:
+            print(f"PLAN DOWNLOAD {item['name']} -> {destination.name}")
+        else:
+            print(f"DOWNLOAD {item['name']} -> {destination.name}")
+            download_file(str(item["url"]), destination)
+            save_checkpoint(
+                checkpoint_path,
+                checkpoint_state,
+                key,
+                {
+                    "name": item["name"],
+                    "episode": episode,
+                    "destination": str(destination),
+                    "result": "downloaded",
+                },
+            )
         report.append(
             {
                 "name": item["name"],
                 "episode": episode,
                 "destination": str(destination),
-                "status": "downloaded",
+                "status": "planned" if args.plan else "downloaded",
             }
         )
-        maybe_write_json_file(args.output_json, report)
+        if not args.plan:
+            maybe_write_json_file(args.output_json, report)
         processed_count += 1
         if reached_max_items(args.max_items, processed_count):
             print(
@@ -1483,7 +1742,7 @@ def command_download_jimaku(args: argparse.Namespace) -> int:
             )
             break
 
-    if args.output_json:
+    if args.output_json and not args.plan:
         maybe_write_json_file(args.output_json, report)
         print(f"Wrote {Path(args.output_json)}")
     return 0
@@ -2102,56 +2361,178 @@ def command_retime_srt(args: argparse.Namespace) -> int:
 
 def command_assemble_player_ready(args: argparse.Namespace) -> int:
     output_dir = Path(args.output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
+    anime_root = Path(args.anime_root).expanduser().resolve(strict=False) if args.anime_root else output_dir.parent.resolve(strict=False)
+    record_path = record_file_path(anime_root, args.record_file)
+    central_log_root = media_hygiene_root(args.central_log_dir)
+    central_log_path = central_log_root / PLAYER_READY_LOG_FILENAME
+    lock_path = lock_dir_path(central_log_root, anime_root)
+    checkpoint_config = build_checkpoint_config(
+        {
+            "video_dir": normalize_path_string(args.video_dir),
+            "subtitle_dir": normalize_path_string(args.subtitle_dir),
+            "output_dir": normalize_path_string(args.output_dir),
+            "video_pattern": args.video_pattern,
+            "subtitle_pattern": args.subtitle_pattern,
+            "link_mode": args.link_mode,
+            "overwrite": args.overwrite,
+        }
+    )
     checkpoint_path, checkpoint_state = load_checkpoint(
         args.checkpoint_json,
         "assemble-player-ready",
-        build_checkpoint_config(
-            {
-                "video_dir": normalize_path_string(args.video_dir),
-                "subtitle_dir": normalize_path_string(args.subtitle_dir),
-                "output_dir": normalize_path_string(args.output_dir),
-                "video_pattern": args.video_pattern,
-                "subtitle_pattern": args.subtitle_pattern,
-                "link_mode": args.link_mode,
-                "overwrite": args.overwrite,
-            }
-        ),
+        checkpoint_config,
     )
-    processed_count = 0
 
-    for label, source_dir, pattern in [
-        ("video", Path(args.video_dir), args.video_pattern),
-        ("subtitle", Path(args.subtitle_dir), args.subtitle_pattern),
-    ]:
-        for source in iter_files(source_dir, pattern):
-            dest = output_dir / source.name
-            key = f"{label}:{source.name}"
-            existing_entry = checkpoint_entry(checkpoint_state, key)
-            if existing_entry is not None and dest.exists() and not args.overwrite:
-                print(f"RESUME {dest.name}")
-                continue
-            action = place_file(source, dest, args.link_mode, args.overwrite)
-            if action in {"copy", "hardlink", "skip", "keep"}:
-                save_checkpoint(
-                    checkpoint_path,
-                    checkpoint_state,
-                    key,
-                    {
-                        "source": str(source),
-                        "destination": str(dest),
-                        "kind": label,
-                        "result": action,
-                    },
-                )
-            if action in {"copy", "hardlink"}:
-                processed_count += 1
-                if reached_max_items(args.max_items, processed_count):
-                    print(
-                        f"STOP after {processed_count} assembled file(s); "
-                        "rerun with the same checkpoint to continue."
+    video_dir = Path(args.video_dir)
+    subtitle_dir = Path(args.subtitle_dir)
+    video_files = iter_files(video_dir, args.video_pattern)
+    if not video_files:
+        raise SystemExit(f"No files matched {args.video_pattern!r} in {video_dir}")
+    subtitle_files = iter_files(subtitle_dir, args.subtitle_pattern)
+    if not subtitle_files:
+        raise SystemExit(f"No files matched {args.subtitle_pattern!r} in {subtitle_dir}")
+
+    planned_outputs: list[dict[str, object]] = []
+    for source in video_files:
+        planned_outputs.append(
+            {
+                "kind": "video",
+                "source": normalize_path_string(str(source)),
+                "destination": normalize_path_string(str(output_dir / source.name)),
+            }
+        )
+    for source in subtitle_files:
+        planned_outputs.append(
+            {
+                "kind": "subtitle",
+                "source": normalize_path_string(str(source)),
+                "destination": normalize_path_string(str(output_dir / source.name)),
+            }
+        )
+
+    source_summary = {
+        "video_file_count": len(video_files),
+        "subtitle_file_count": len(subtitle_files),
+    }
+    fingerprint_payload = {
+        "command": "assemble-player-ready",
+        "config": checkpoint_config,
+        "planned_outputs": [
+            {
+                "kind": item["kind"],
+                "source": item["source"],
+                "destination": item["destination"],
+            }
+            for item in planned_outputs
+        ],
+    }
+    run_fingerprint = hashlib.sha256(stable_json_dumps(fingerprint_payload).encode("utf-8")).hexdigest()
+
+    completed_record = read_json_object(record_path)
+    if completed_record is not None and player_ready_record_matches(completed_record, run_fingerprint, planned_outputs):
+        print(f"RESUME {anime_root.name} from {record_path.name}")
+        return 0
+
+    lock_owner = None
+    started_at = utc_now_iso()
+    if not args.plan:
+        lock_owner = acquire_directory_lock(
+            lock_path,
+            {
+                "pid": os.getpid(),
+                "task_id": os.environ.get("HERMES_KANBAN_TASK"),
+                "anime_title": anime_root.name,
+                "record_path": normalize_path_string(str(record_path)),
+                "run_fingerprint": run_fingerprint,
+                "started_at": started_at,
+            },
+        )
+        completed_record = read_json_object(record_path)
+        if completed_record is not None and player_ready_record_matches(completed_record, run_fingerprint, planned_outputs):
+            print(f"RESUME {anime_root.name} from {record_path.name}")
+            return 0
+
+    processed_count = 0
+    try:
+        if not args.plan:
+            output_dir.mkdir(parents=True, exist_ok=True)
+        for label, source_dir, pattern in [
+            ("video", video_dir, args.video_pattern),
+            ("subtitle", subtitle_dir, args.subtitle_pattern),
+        ]:
+            for source in iter_files(source_dir, pattern):
+                dest = output_dir / source.name
+                key = f"{label}:{source.name}"
+                existing_entry = checkpoint_entry(checkpoint_state, key)
+                if existing_entry is not None and dest.exists() and not args.overwrite:
+                    print(f"RESUME {dest.name}")
+                    continue
+                action = place_file(source, dest, args.link_mode, args.overwrite, plan=args.plan)
+                if not args.plan and action in {"copy", "hardlink", "skip", "keep"}:
+                    save_checkpoint(
+                        checkpoint_path,
+                        checkpoint_state,
+                        key,
+                        {
+                            "source": str(source),
+                            "destination": str(dest),
+                            "kind": label,
+                            "result": action,
+                        },
                     )
-                    return 0
+                if action in {"copy", "hardlink"}:
+                    processed_count += 1
+                    if reached_max_items(args.max_items, processed_count):
+                        print(
+                            f"STOP after {processed_count} assembled file(s); "
+                            "rerun with the same checkpoint to continue."
+                        )
+                        return 0
+    finally:
+        if lock_owner is not None:
+            release_directory_lock(lock_owner)
+
+    if args.plan:
+        return 0
+
+    output_file_counts = {
+        "video": len(iter_files(output_dir, args.video_pattern)),
+        "subtitle": len(iter_files(output_dir, args.subtitle_pattern)),
+    }
+    output_file_counts["total"] = output_file_counts["video"] + output_file_counts["subtitle"]
+    validation_checks = [
+        {
+            "name": "all planned outputs exist",
+            "passed": all(Path(str(item["destination"])).exists() for item in planned_outputs),
+        },
+        {
+            "name": "video count matches source",
+            "passed": output_file_counts["video"] == source_summary["video_file_count"],
+        },
+        {
+            "name": "subtitle count matches source",
+            "passed": output_file_counts["subtitle"] == source_summary["subtitle_file_count"],
+        },
+    ]
+    validation_status = "passed" if all(check["passed"] for check in validation_checks) else "warning"
+    completed_at = utc_now_iso()
+    record = build_player_ready_record(
+        anime_root=anime_root,
+        record_path=record_path,
+        central_log_path=central_log_path,
+        lock_path=lock_path,
+        started_at=started_at,
+        completed_at=completed_at,
+        run_fingerprint=run_fingerprint,
+        args=args,
+        planned_outputs=planned_outputs,
+        source_summary=source_summary,
+        output_file_counts=output_file_counts,
+        validation_status=validation_status,
+        validation_checks=validation_checks,
+    )
+    write_json_file(record_path, record)
+    append_jsonl_file(central_log_path, record)
     return 0
 
 
@@ -2159,7 +2540,8 @@ def command_pair_subtitles(args: argparse.Namespace) -> int:
     video_dir = Path(args.video_dir)
     subtitle_dir = Path(args.subtitle_dir)
     output_dir = Path(args.output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
+    if not args.plan:
+        output_dir.mkdir(parents=True, exist_ok=True)
     checkpoint_path, checkpoint_state = load_checkpoint(
         args.checkpoint_json,
         "pair-subtitles",
@@ -2226,10 +2608,11 @@ def command_pair_subtitles(args: argparse.Namespace) -> int:
                     "status": "resumed",
                 }
             )
-            maybe_write_json_file(args.output_json, report)
+            if not args.plan:
+                maybe_write_json_file(args.output_json, report)
             continue
 
-        video_action = place_file(video, dest_video, args.link_mode, args.overwrite)
+        video_action = place_file(video, dest_video, args.link_mode, args.overwrite, plan=args.plan)
 
         dest_subtitle: str | None = None
         subtitle_action = "missing"
@@ -2237,23 +2620,24 @@ def command_pair_subtitles(args: argparse.Namespace) -> int:
             print(f"SKIP subtitle for {video.name} (episode {episode:02d})")
         else:
             subtitle_dest = output_dir / f"{video.stem}{subtitle.suffix.lower()}"
-            subtitle_action = place_file(subtitle, subtitle_dest, args.link_mode, args.overwrite)
+            subtitle_action = place_file(subtitle, subtitle_dest, args.link_mode, args.overwrite, plan=args.plan)
             dest_subtitle = str(subtitle_dest)
 
-        save_checkpoint(
-            checkpoint_path,
-            checkpoint_state,
-            key,
-            {
-                "episode": episode,
-                "video": str(video),
-                "subtitle": None if subtitle is None else str(subtitle),
-                "dest_video": str(dest_video),
-                "dest_subtitle": dest_subtitle,
-                "video_result": video_action,
-                "subtitle_result": subtitle_action,
-            },
-        )
+        if not args.plan:
+            save_checkpoint(
+                checkpoint_path,
+                checkpoint_state,
+                key,
+                {
+                    "episode": episode,
+                    "video": str(video),
+                    "subtitle": None if subtitle is None else str(subtitle),
+                    "dest_video": str(dest_video),
+                    "dest_subtitle": dest_subtitle,
+                    "video_result": video_action,
+                    "subtitle_result": subtitle_action,
+                },
+            )
         report.append(
             {
                 "episode": episode,
@@ -2263,7 +2647,8 @@ def command_pair_subtitles(args: argparse.Namespace) -> int:
                 "dest_subtitle": dest_subtitle,
             }
         )
-        maybe_write_json_file(args.output_json, report)
+        if not args.plan:
+            maybe_write_json_file(args.output_json, report)
         if video_action in {"copy", "hardlink"} or subtitle_action in {"copy", "hardlink"}:
             processed_count += 1
             if reached_max_items(args.max_items, processed_count):
@@ -2276,7 +2661,7 @@ def command_pair_subtitles(args: argparse.Namespace) -> int:
     for episode in sorted(episode for episode in subtitle_map if episode not in video_map):
         print(f"SKIP {subtitle_map[episode].name} (no matching video for episode {episode:02d})")
 
-    if args.output_json:
+    if args.output_json and not args.plan:
         maybe_write_json_file(args.output_json, report)
         print(f"Wrote {Path(args.output_json)}")
     return 0
@@ -2307,6 +2692,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Stop after this many newly converted files.",
     )
     convert.add_argument("--overwrite", action="store_true")
+    convert.add_argument("--plan", action="store_true")
     convert.set_defaults(func=command_convert_chrome)
 
     list_jimaku = subparsers.add_parser(
@@ -2374,6 +2760,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     download.add_argument("--output-json")
     download.add_argument("--overwrite", action="store_true")
+    download.add_argument("--plan", action="store_true")
     download.set_defaults(func=command_download_jimaku)
 
     sync = subparsers.add_parser(
@@ -2496,7 +2883,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=positive_int,
         help="Stop after this many newly copied or linked files.",
     )
+    assemble.add_argument("--anime-root")
+    assemble.add_argument("--record-file")
+    assemble.add_argument("--central-log-dir", default=str(MEDIA_HYGIENE_ROOT))
     assemble.add_argument("--overwrite", action="store_true")
+    assemble.add_argument("--plan", action="store_true")
     assemble.set_defaults(func=command_assemble_player_ready)
 
     pair = subparsers.add_parser(
@@ -2531,6 +2922,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     pair.add_argument("--output-json")
     pair.add_argument("--overwrite", action="store_true")
+    pair.add_argument("--plan", action="store_true")
     pair.set_defaults(func=command_pair_subtitles)
 
     return parser

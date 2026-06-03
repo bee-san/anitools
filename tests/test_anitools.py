@@ -136,6 +136,150 @@ class AnitoolsResumeTests(unittest.TestCase):
         self.assertEqual(checkpoint_data["summary"]["completed"], 2)
         self.assertIn("config", checkpoint_data)
 
+    def test_assemble_player_ready_writes_record_and_skips_on_rerun(self) -> None:
+        root = self.make_case_dir()
+        video_dir = root / "video"
+        subtitle_dir = root / "subs"
+        output_dir = root / "Player Ready"
+        central_log_dir = root / "media-hygiene"
+        video_dir.mkdir()
+        subtitle_dir.mkdir()
+
+        (video_dir / "Show - 01.mkv").write_bytes(b"video-1")
+        (video_dir / "Show - 02.mkv").write_bytes(b"video-2")
+        (subtitle_dir / "Show - 01.srt").write_text(
+            "1\n00:00:01,000 --> 00:00:02,000\none\n",
+            encoding="utf-8",
+        )
+        (subtitle_dir / "Show - 02.srt").write_text(
+            "1\n00:00:02,000 --> 00:00:03,000\ntwo\n",
+            encoding="utf-8",
+        )
+
+        args = [
+            "assemble-player-ready",
+            "--video-dir",
+            str(video_dir),
+            "--subtitle-dir",
+            str(subtitle_dir),
+            "--output-dir",
+            str(output_dir),
+            "--central-log-dir",
+            str(central_log_dir),
+        ]
+
+        first_exit = self.run_main(args)
+        self.assertEqual(first_exit, 0)
+
+        record_path = root / "ANITOOLS_PLAYER_READY.txt"
+        log_path = central_log_dir / "player-ready-runs.jsonl"
+        self.assertTrue(record_path.exists())
+        self.assertTrue(log_path.exists())
+
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+        self.assertEqual(record["command"], "assemble-player-ready")
+        self.assertEqual(record["status"], "completed")
+        self.assertEqual(record["source_paths"]["video_dir"], str(video_dir.resolve()))
+        self.assertEqual(record["output_paths"]["player_ready_dir"], str(output_dir.resolve()))
+        self.assertEqual(record["output_file_counts"], {"video": 2, "subtitle": 2, "total": 4})
+        self.assertEqual(record["validation"]["status"], "passed")
+        self.assertTrue(all(Path(item["destination"]).exists() for item in record["planned_outputs"]))
+        self.assertIsNone(record["promotion_manifest_path"])
+        self.assertIsNone(record["quarantine_manifest_path"])
+
+        log_entries = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(log_entries), 1)
+        self.assertEqual(log_entries[0]["run_fingerprint"], record["run_fingerprint"])
+        self.assertEqual(log_entries[0]["record_path"], str(record_path.resolve()))
+
+        second_exit = self.run_main(args)
+        self.assertEqual(second_exit, 0)
+        log_entries_after = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(log_entries_after), 1)
+
+    def test_assemble_player_ready_plan_mode_does_not_write_outputs(self) -> None:
+        root = self.make_case_dir()
+        video_dir = root / "video"
+        subtitle_dir = root / "subs"
+        output_dir = root / "Player Ready"
+        central_log_dir = root / "media-hygiene"
+        video_dir.mkdir()
+        subtitle_dir.mkdir()
+
+        (video_dir / "Show - 01.mkv").write_bytes(b"video-1")
+        (subtitle_dir / "Show - 01.srt").write_text(
+            "1\n00:00:01,000 --> 00:00:02,000\none\n",
+            encoding="utf-8",
+        )
+
+        exit_code = self.run_main(
+            [
+                "assemble-player-ready",
+                "--video-dir",
+                str(video_dir),
+                "--subtitle-dir",
+                str(subtitle_dir),
+                "--output-dir",
+                str(output_dir),
+                "--central-log-dir",
+                str(central_log_dir),
+                "--plan",
+            ]
+        )
+        self.assertEqual(exit_code, 0)
+        self.assertFalse(output_dir.exists())
+        self.assertFalse((root / "ANITOOLS_PLAYER_READY.txt").exists())
+        self.assertFalse((central_log_dir / "player-ready-runs.jsonl").exists())
+
+    def test_assemble_player_ready_refuses_active_lock(self) -> None:
+        root = self.make_case_dir()
+        video_dir = root / "video"
+        subtitle_dir = root / "subs"
+        output_dir = root / "Player Ready"
+        central_log_dir = root / "media-hygiene"
+        video_dir.mkdir()
+        subtitle_dir.mkdir()
+
+        (video_dir / "Show - 01.mkv").write_bytes(b"video-1")
+        (subtitle_dir / "Show - 01.srt").write_text(
+            "1\n00:00:01,000 --> 00:00:02,000\none\n",
+            encoding="utf-8",
+        )
+
+        lock_dir = anitools.lock_dir_path(anitools.media_hygiene_root(str(central_log_dir)), root)
+        lock_dir.parent.mkdir(parents=True, exist_ok=True)
+        lock_dir.mkdir(parents=False, exist_ok=False)
+        (lock_dir / "owner.json").write_text(
+            json.dumps(
+                {
+                    "pid": os.getpid(),
+                    "anime_title": root.name,
+                    "task_id": "test-lock",
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.addCleanup(shutil.rmtree, lock_dir, True)
+
+        with self.assertRaises(SystemExit) as exc_info:
+            anitools.main(
+                [
+                    "assemble-player-ready",
+                    "--video-dir",
+                    str(video_dir),
+                    "--subtitle-dir",
+                    str(subtitle_dir),
+                    "--output-dir",
+                    str(output_dir),
+                    "--central-log-dir",
+                    str(central_log_dir),
+                ]
+            )
+
+        self.assertIn("Another run is already processing", str(exc_info.exception))
+        self.assertFalse(output_dir.exists())
+
+
     def test_retime_srt_resumes_without_double_shift(self) -> None:
         root = self.make_case_dir()
         subtitle_dir = root
