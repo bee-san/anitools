@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import os
 import shutil
 import unittest
 import uuid
@@ -31,6 +32,47 @@ class AnitoolsResumeTests(unittest.TestCase):
     def run_main(self, argv: list[str]) -> int:
         with contextlib.redirect_stdout(io.StringIO()):
             return anitools.main(argv)
+
+    def test_load_dotenv_file_sets_missing_values(self) -> None:
+        root = self.make_case_dir()
+        dotenv = root / ".env"
+        dotenv.write_text(
+            "# local secrets\nJIMAKU_API_KEY='fixture-key'\nINVALID-NAME=skip\n",
+            encoding="utf-8",
+        )
+        old_value = os.environ.pop("JIMAKU_API_KEY", None)
+        self.addCleanup(
+            lambda: (
+                os.environ.pop("JIMAKU_API_KEY", None),
+                os.environ.__setitem__("JIMAKU_API_KEY", old_value)
+                if old_value is not None
+                else None,
+            )
+        )
+
+        anitools.load_dotenv_file(dotenv)
+
+        self.assertEqual(os.environ["JIMAKU_API_KEY"], "fixture-key")
+        self.assertNotIn("INVALID-NAME", os.environ)
+
+    def test_load_dotenv_file_does_not_override_existing_values(self) -> None:
+        root = self.make_case_dir()
+        dotenv = root / ".env"
+        dotenv.write_text("JIMAKU_API_KEY='file-value'\n", encoding="utf-8")
+        old_value = os.environ.get("JIMAKU_API_KEY")
+        os.environ["JIMAKU_API_KEY"] = "existing-value"
+        self.addCleanup(
+            lambda: (
+                os.environ.pop("JIMAKU_API_KEY", None),
+                os.environ.__setitem__("JIMAKU_API_KEY", old_value)
+                if old_value is not None
+                else None,
+            )
+        )
+
+        anitools.load_dotenv_file(dotenv)
+
+        self.assertEqual(os.environ["JIMAKU_API_KEY"], "existing-value")
 
     def test_pair_subtitles_resumes_from_checkpoint(self) -> None:
         root = self.make_case_dir()

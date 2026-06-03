@@ -8,6 +8,7 @@ import difflib
 import html
 import importlib.util
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -21,6 +22,40 @@ from statistics import median
 
 
 JIMAKU_BASE_URL = "https://jimaku.cc"
+
+
+def parse_dotenv_value(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+        return value[1:-1]
+    return value
+
+
+def load_dotenv_file(path: Path) -> None:
+    """Load a simple KEY=VALUE .env file without overriding existing env vars."""
+    if not path.exists():
+        return
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if not key or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+            continue
+        os.environ.setdefault(key, parse_dotenv_value(value))
+
+
+def load_local_dotenv() -> None:
+    """Load .env from the current directory and repo directory, if present."""
+    candidates = [Path.cwd() / ".env", Path(__file__).resolve().with_name(".env")]
+    seen: set[Path] = set()
+    for candidate in candidates:
+        resolved = candidate.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        load_dotenv_file(resolved)
 
 PRESET_PATTERNS = {
     "webrip-netflix-ja-cc": re.compile(
@@ -2502,6 +2537,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    load_local_dotenv()
     parser = build_parser()
     args = parser.parse_args(argv)
     return args.func(args)
