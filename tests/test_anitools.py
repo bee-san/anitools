@@ -248,7 +248,9 @@ class AnitoolsResumeTests(unittest.TestCase):
         sidecar = dest.with_name(f"._{dest.name}")
 
         def fake_copy2(src: Path, dst: Path) -> str:
-            Path(dst).write_text(Path(src).read_text(encoding="utf-8"), encoding="utf-8")
+            self.assertEqual(src, source)
+            self.assertEqual(dst, dest)
+            dest.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
             sidecar.write_bytes(b"appledouble")
             return str(dst)
 
@@ -256,7 +258,7 @@ class AnitoolsResumeTests(unittest.TestCase):
             action = anitools.place_file(source, dest, "copy", overwrite=False)
 
         self.assertEqual(action, "copy")
-        copy2.assert_called_once()
+        copy2.assert_called_once_with(source, dest)
         self.assertTrue(dest.exists())
         self.assertFalse(sidecar.exists())
 

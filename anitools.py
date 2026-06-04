@@ -819,34 +819,62 @@ def remove_appledouble_sidecar(path: Path) -> None:
         pass
 
 
-def place_file(source: Path, dest: Path, link_mode: str, overwrite: bool, *, plan: bool = False) -> str:
+def placement_prefix(plan: bool) -> str:
+    return "PLAN " if plan else ""
+
+
+def existing_place_file_action(
+    source: Path,
+    dest: Path,
+    link_mode: str,
+    overwrite: bool,
+    *,
+    plan: bool,
+) -> str | None:
     if same_path(source, dest):
         if not plan:
             remove_appledouble_sidecar(dest)
-        print(f"{'PLAN ' if plan else ''}KEEP {dest.name}")
+        print(f"{placement_prefix(plan)}KEEP {dest.name}")
         return "keep"
-    if dest.exists():
-        if not overwrite:
-            if not plan:
-                remove_appledouble_sidecar(dest)
-            print(f"{'PLAN ' if plan else ''}SKIP {dest.name}")
-            return "skip"
-        if plan:
-            print(f"PLAN REPLACE {source} -> {dest}")
-            return link_mode
-        dest.unlink()
-        remove_appledouble_sidecar(dest)
-    elif plan:
-        print(f"PLAN ADD {source} -> {dest}")
+
+    if not dest.exists():
+        return None
+
+    if not overwrite:
+        if not plan:
+            remove_appledouble_sidecar(dest)
+        print(f"{placement_prefix(plan)}SKIP {dest.name}")
+        return "skip"
+
+    if plan:
+        print(f"PLAN REPLACE {source} -> {dest}")
         return link_mode
+
+    dest.unlink()
+    remove_appledouble_sidecar(dest)
+    return None
+
+
+def write_placed_file(source: Path, dest: Path, link_mode: str) -> str:
     print(f"ADD {source} -> {dest}")
     if link_mode == "copy":
         shutil.copy2(source, dest)
         remove_appledouble_sidecar(dest)
         return "copy"
-    else:
-        dest.hardlink_to(source)
-        return "hardlink"
+    dest.hardlink_to(source)
+    return "hardlink"
+
+
+def place_file(source: Path, dest: Path, link_mode: str, overwrite: bool, *, plan: bool = False) -> str:
+    existing_action = existing_place_file_action(source, dest, link_mode, overwrite, plan=plan)
+    if existing_action is not None:
+        return existing_action
+
+    if plan:
+        print(f"PLAN ADD {source} -> {dest}")
+        return link_mode
+
+    return write_placed_file(source, dest, link_mode)
 
 
 def normalize_language_aliases(value: str | None) -> set[str]:
@@ -1483,6 +1511,135 @@ def best_shift_with_score(
     return best_value, best_score
 
 
+def convert_chrome_checkpoint_config(
+    args: argparse.Namespace,
+    output_dir: Path,
+) -> dict[str, object]:
+    return build_checkpoint_config(
+        {
+            "input_dir": normalize_path_string(args.input_dir),
+            "output_dir": normalize_path_string(str(output_dir)),
+            "pattern": args.pattern,
+            "audio_bitrate": args.audio_bitrate,
+            "video_map": args.video_map,
+            "overwrite": args.overwrite,
+        }
+    )
+
+
+def build_convert_chrome_command(
+    ffmpeg: str,
+    source: Path,
+    dest: Path,
+    args: argparse.Namespace,
+) -> list[str]:
+    ffmpeg_overwrite_flag = "-y" if args.overwrite else "-n"
+    return [
+        ffmpeg,
+        "-hide_banner",
+        "-nostdin",
+        ffmpeg_overwrite_flag,
+        "-i",
+        str(source),
+        "-map",
+        args.video_map,
+        "-map",
+        "0:a",
+        "-map",
+        "0:s?",
+        "-map",
+        "0:t?",
+        "-map_metadata",
+        "0",
+        "-map_chapters",
+        "0",
+        "-c",
+        "copy",
+        "-c:a",
+        "aac",
+        "-b:a",
+        args.audio_bitrate,
+        str(dest),
+    ]
+
+
+def save_convert_chrome_checkpoint(
+    checkpoint_path: Path | None,
+    checkpoint_state: dict[str, object],
+    key: str,
+    source: Path,
+    dest: Path,
+    result: str,
+) -> None:
+    save_checkpoint(
+        checkpoint_path,
+        checkpoint_state,
+        key,
+        {
+            "source": str(source),
+            "destination": str(dest),
+            "result": result,
+        },
+    )
+
+
+def skip_existing_convert_output(
+    args: argparse.Namespace,
+    checkpoint_path: Path | None,
+    checkpoint_state: dict[str, object],
+    key: str,
+    source: Path,
+    dest: Path,
+) -> bool:
+    if not dest.exists() or args.overwrite:
+        return False
+
+    print(f"SKIP {dest.name}")
+    if not args.plan:
+        save_convert_chrome_checkpoint(
+            checkpoint_path,
+            checkpoint_state,
+            key,
+            source,
+            dest,
+            "skipped-existing",
+        )
+    return True
+
+
+def process_convert_chrome_source(
+    ffmpeg: str,
+    output_dir: Path,
+    args: argparse.Namespace,
+    checkpoint_path: Path | None,
+    checkpoint_state: dict[str, object],
+    source: Path,
+) -> bool:
+    dest = output_dir / source.name
+    key = source.name
+    existing_entry = checkpoint_entry(checkpoint_state, key)
+    if existing_entry is not None and dest.exists() and not args.overwrite:
+        print(f"RESUME {dest.name}")
+        return False
+    if skip_existing_convert_output(args, checkpoint_path, checkpoint_state, key, source, dest):
+        return False
+
+    cmd = build_convert_chrome_command(ffmpeg, source, dest, args)
+    if args.plan:
+        print(f"PLAN CONVERT {source} -> {dest}")
+    else:
+        run(cmd)
+        save_convert_chrome_checkpoint(
+            checkpoint_path,
+            checkpoint_state,
+            key,
+            source,
+            dest,
+            "converted",
+        )
+    return True
+
+
 def command_convert_chrome(args: argparse.Namespace) -> int:
     ffmpeg = "ffmpeg" if args.plan else ensure_tool("ffmpeg")
     input_dir = Path(args.input_dir)
@@ -1492,16 +1649,7 @@ def command_convert_chrome(args: argparse.Namespace) -> int:
     checkpoint_path, checkpoint_state = load_checkpoint(
         args.checkpoint_json,
         "convert-chrome",
-        build_checkpoint_config(
-            {
-                "input_dir": normalize_path_string(args.input_dir),
-                "output_dir": normalize_path_string(str(output_dir)),
-                "pattern": args.pattern,
-                "audio_bitrate": args.audio_bitrate,
-                "video_map": args.video_map,
-                "overwrite": args.overwrite,
-            }
-        ),
+        convert_chrome_checkpoint_config(args, output_dir),
     )
 
     mkv_files = iter_files(input_dir, args.pattern)
@@ -1510,68 +1658,16 @@ def command_convert_chrome(args: argparse.Namespace) -> int:
 
     processed_count = 0
     for source in mkv_files:
-        dest = output_dir / source.name
-        key = source.name
-        existing_entry = checkpoint_entry(checkpoint_state, key)
-        if existing_entry is not None and dest.exists() and not args.overwrite:
-            print(f"RESUME {dest.name}")
-            continue
-        if dest.exists() and not args.overwrite:
-            print(f"SKIP {dest.name}")
-            if not args.plan:
-                save_checkpoint(
-                    checkpoint_path,
-                    checkpoint_state,
-                    key,
-                    {
-                        "source": str(source),
-                        "destination": str(dest),
-                        "result": "skipped-existing",
-                    },
-                )
-            continue
-        ffmpeg_overwrite_flag = "-y" if args.overwrite else "-n"
-        cmd = [
+        processed = process_convert_chrome_source(
             ffmpeg,
-            "-hide_banner",
-            "-nostdin",
-            ffmpeg_overwrite_flag,
-            "-i",
-            str(source),
-            "-map",
-            args.video_map,
-            "-map",
-            "0:a",
-            "-map",
-            "0:s?",
-            "-map",
-            "0:t?",
-            "-map_metadata",
-            "0",
-            "-map_chapters",
-            "0",
-            "-c",
-            "copy",
-            "-c:a",
-            "aac",
-            "-b:a",
-            args.audio_bitrate,
-            str(dest),
-        ]
-        if args.plan:
-            print(f"PLAN CONVERT {source} -> {dest}")
-        else:
-            run(cmd)
-            save_checkpoint(
-                checkpoint_path,
-                checkpoint_state,
-                key,
-                {
-                    "source": str(source),
-                    "destination": str(dest),
-                    "result": "converted",
-                },
-            )
+            output_dir,
+            args,
+            checkpoint_path,
+            checkpoint_state,
+            source,
+        )
+        if not processed:
+            continue
         processed_count += 1
         if reached_max_items(args.max_items, processed_count):
             print(
