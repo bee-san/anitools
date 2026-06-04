@@ -28,6 +28,7 @@ For long shows, use these flags on the long-running commands:
 - rerun the same command with the same checkpoint file to resume
 - keep the command arguments the same when reusing a checkpoint file
 - `--max-items <n>` intentionally stops after `n` newly processed items so you can chunk a large run
+- `--plan` previews the file moves for the file-copying commands without writing outputs or records
 
 This is most important for:
 
@@ -51,6 +52,8 @@ python .\anitools.py pair-subtitles `
 ```
 
 Run the same command again later with the same checkpoint file to continue where it left off.
+
+`assemble-player-ready` also writes a per-anime `ANITOOLS_PLAYER_READY.txt` record in the anime root and a central JSONL log under `/Volumes/data/.media-hygiene/anitools/`; use `--plan` to preview before writing anything.
 
 ## Requirements
 

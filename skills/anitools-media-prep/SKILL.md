@@ -24,14 +24,15 @@ Use `anitools.py` as a small-command toolbox. Prefer inspectable steps over one-
 3. Inspect Jimaku with `list-jimaku --json` before downloading when the entry may contain multiple subtitle sets or messy names.
 4. Download subtitles with `download-jimaku`; when running single-folder mode, write to the same `Player Ready` folder used by `convert-chrome`.
 5. Pair videos and subtitles with `pair-subtitles` into the final drag-and-drop folder. In single-folder mode, set both `--video-dir` and `--subtitle-dir` to `Player Ready` and keep `--output-dir` as `Player Ready`.
-6. Sync subtitles with `sync-subtitles`; let `auto` choose timed-reference alignment first and AI fallback second, then inspect the sync report before treating the result as final.
-7. Use `measure-offsets` plus `retime-srt --offsets-json` only when the user explicitly wants a constant-shift workflow or when debugging sync quality.
-8. Re-run only the failed or ambiguous step instead of restarting the whole workflow.
-9. After the final folder is complete and the user does not want to keep run artifacts, delete generated checkpoint JSON, report JSON, and temporary progress logs for that run.
+6. Use `--plan` on `convert-chrome`, `download-jimaku`, `pair-subtitles`, or `assemble-player-ready` when you only want a preview; `assemble-player-ready` writes a per-anime `ANITOOLS_PLAYER_READY.txt` record plus a central JSONL log under `/Volumes/data/.media-hygiene/anitools/` after a real run.
+7. Sync subtitles with `sync-subtitles`; let `auto` choose timed-reference alignment first and AI fallback second, then inspect the sync report before treating the result as final.
+8. Use `measure-offsets` plus `retime-srt --offsets-json` only when the user explicitly wants a constant-shift workflow or when debugging sync quality.
+9. Re-run only the failed or ambiguous step instead of restarting the whole workflow.
 
 ## Resume Strategy
 
 - For long runs, always use `--checkpoint-json` on `convert-chrome`, `download-jimaku`, `pair-subtitles`, `sync-subtitles`, `measure-offsets`, `retime-srt`, and `assemble-player-ready`.
+- Use `--plan` on the file-copying commands when you want to preview a run without writing outputs or records.
 - Use `--max-items` to intentionally chunk large jobs such as long-running shows.
 - Reuse the same checkpoint file when rerunning the same step so the command resumes completed items instead of starting over.
 - Keep the arguments the same when reusing a checkpoint file; if the step configuration changes, start a new checkpoint file.
