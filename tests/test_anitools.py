@@ -247,12 +247,14 @@ class AnitoolsResumeTests(unittest.TestCase):
         source.write_text("payload\n", encoding="utf-8")
         sidecar = dest.with_name(f"._{dest.name}")
 
+        real_copy2 = anitools.shutil.copy2
+
         def fake_copy2(src: Path, dst: Path) -> str:
             self.assertEqual(src, source)
             self.assertEqual(dst, dest)
-            dest.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
+            result = real_copy2(source, dest)
             sidecar.write_bytes(b"appledouble")
-            return str(dst)
+            return str(result)
 
         with mock.patch.object(anitools.shutil, "copy2", side_effect=fake_copy2) as copy2:
             action = anitools.place_file(source, dest, "copy", overwrite=False)
