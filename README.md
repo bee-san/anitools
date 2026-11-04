@@ -1,5 +1,7 @@
 # anitools
 
+[![Discord](https://img.shields.io/discord/754001738184392704?logo=discord&label=Discord)](https://discord.skerritt.blog)
+
 Small Python utilities for the exact media workflow from this thread:
 
 - convert MKVs to browser-safe AAC audio while copying video/subtitles
